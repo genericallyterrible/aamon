@@ -37,6 +37,7 @@ import sys
 import textwrap
 import threading
 import time
+import traceback
 import weakref
 from collections.abc import Callable
 from concurrent.futures import CancelledError, Future
@@ -2514,6 +2515,121 @@ def test_unrecoverable_is_not_swallowed_by_except_exception(make: MakeType):
     assert svc.call(task).exception(TIMEOUT) is error
 
 
+def unrecoverable_error(svc: Recorder, task: Callable[[], object]) -> BaseException:
+    """Run `task`, which must raise Unrecoverable, and return what the future got."""
+    error = svc.call(task).exception(TIMEOUT)
+    assert error is not None
+    return error
+
+
+def test_unrecoverable_keeps_the_explicit_cause(make: MakeType):
+    """``raise Unrecoverable(error) from cause`` chains as if `error` was raised."""
+    svc = make(failure_behavior=FailureBehavior.FORGIVING)
+    cause = KeyError("low-level")
+
+    def task():
+        raise Unrecoverable(ValueError("bad id")) from cause
+
+    error = unrecoverable_error(svc, task)
+    assert type(error) is ValueError
+    assert error.__cause__ is cause
+    assert error.__suppress_context__
+
+
+def test_unrecoverable_from_none_suppresses_the_context(make: MakeType):
+    svc = make(failure_behavior=FailureBehavior.FORGIVING)
+
+    def task():
+        try:
+            raise KeyError("low-level")
+        except KeyError:
+            raise Unrecoverable(ValueError("bad id")) from None
+
+    error = unrecoverable_error(svc, task)
+    assert error.__cause__ is None
+    assert error.__suppress_context__
+
+
+def test_unrecoverable_keeps_the_implicit_context(make: MakeType):
+    svc = make(failure_behavior=FailureBehavior.FORGIVING)
+    handled = KeyError("low-level")
+
+    def task():
+        try:
+            raise handled
+        except KeyError:
+            raise Unrecoverable(ValueError("bad id"))
+
+    error = unrecoverable_error(svc, task)
+    assert error.__context__ is handled
+    assert error.__cause__ is None
+    assert not error.__suppress_context__
+
+
+def test_unrecoverable_has_a_traceback_to_the_raise(make: MakeType, caplog):
+    """The error was never raised itself, so the traceback comes from the wrapper."""
+    svc = make(failure_behavior=FailureBehavior.FORGIVING)
+
+    def task_that_raises():
+        raise Unrecoverable(ValueError("bad id"))
+
+    with caplog.at_level(logging.ERROR, logger=service_module.__name__):
+        error = unrecoverable_error(svc, task_that_raises)
+    frames = [f.name for f in traceback.extract_tb(error.__traceback__)]
+    assert frames[-1] == "task_that_raises"
+    logged = [r.exc_info for r in caplog.records if r.exc_info]
+    assert [info[1] for info in logged] == [error]
+    assert logged[0][2] is error.__traceback__, "the log must show the traceback"
+
+
+@pytest.mark.parametrize("chained", [False, True], ids=["plain", "from_itself"])
+def test_unrecoverable_around_an_error_that_was_already_raised(
+    make: MakeType, chained: bool
+):
+    """The usual way to mark a caught error as fatal. It must not end up as its
+    own cause or context, and it keeps the traceback of where it was raised."""
+    svc = make(failure_behavior=FailureBehavior.FORGIVING)
+
+    def raises_low_level():
+        raise KeyError("already raised")
+
+    def task():
+        try:
+            raises_low_level()
+        except KeyError as e:
+            if chained:
+                raise Unrecoverable(e) from e
+            raise Unrecoverable(e)
+
+    error = unrecoverable_error(svc, task)
+    assert type(error) is KeyError
+    assert error.__cause__ is not error
+    assert error.__context__ is not error
+    frames = [f.name for f in traceback.extract_tb(error.__traceback__)]
+    assert frames[-2:] == ["task", "raises_low_level"]
+
+
+def test_unrecoverable_does_not_overwrite_the_errors_own_chain(make: MakeType):
+    svc = make(failure_behavior=FailureBehavior.FORGIVING)
+
+    def task():
+        try:
+            try:
+                raise KeyError("first")
+            except KeyError as first:
+                raise ValueError("inner") from first
+        except ValueError as inner:
+            try:
+                raise OSError("unrelated")
+            except OSError:
+                raise Unrecoverable(inner)
+
+    error = unrecoverable_error(svc, task)
+    assert type(error) is ValueError
+    assert type(error.__cause__) is KeyError
+    assert type(error.__context__) is KeyError
+
+
 def test_unrecoverable_never_reaches_the_outside(make: MakeType, caplog):
     """Futures, statuses and the log all get the wrapped error."""
     svc = make(backoff=0, failure_behavior=FailureBehavior.FORGIVING)
@@ -2760,7 +2876,7 @@ def test_task_requeues_until_the_polled_state_is_done(make: MakeType):
 
 def test_task_cancels_when_the_polled_state_says_it_is_gone(make: MakeType):
     replies = iter(["running", "gone"])
-    states: list[str] = []
+    states = []
     svc = make(Poller, interval=0.01, poll_hook=lambda: states.append(next(replies)))
     future = svc.call(lambda: REQUEUE if states[-1] == "running" else CANCEL)
     assert concurrent.futures.wait([future], TIMEOUT).done

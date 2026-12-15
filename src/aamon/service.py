@@ -225,6 +225,12 @@ class Unrecoverable(BaseException):
     -----
     It derives from `BaseException`, so ``except Exception`` in a task does
     not swallow it and the task is not retried. Don't catch it.
+
+    Chaining works as if `error` had been raised there: in
+    ``raise Unrecoverable(error) from cause``, `cause` becomes
+    ``error.__cause__``, and the exception being handled becomes its
+    ``__context__``. The traceback is the one up to the ``raise``. An `error`
+    that already has a traceback or context keeps it.
     """
 
     def __init__(self, error: Exception):
@@ -358,9 +364,22 @@ def _settle(
 
 
 def _unwrap(fatal: Unrecoverable) -> Exception:
-    """Log the error inside `fatal`, and return it for the affected futures."""
-    _logger.error("unrecoverable error", exc_info=fatal.error)
-    return fatal.error
+    """Log the error inside `fatal`, and return it for the affected futures.
+
+    The wrapper is only a carrier, so what the task attached to it moves onto
+    the error: ``from`` (or ``from None``), the exception being handled, and the
+    traceback. An error that was already raised keeps what it has.
+    """
+    error = fatal.error
+    if error.__traceback__ is None:
+        error.__traceback__ = fatal.__traceback__
+    if fatal.__cause__ is not None or fatal.__suppress_context__:
+        if fatal.__cause__ is not error:  # `raise Unrecoverable(e) from e`
+            error.__cause__ = fatal.__cause__
+    elif error.__context__ is None and fatal.__context__ is not error:
+        error.__context__ = fatal.__context__
+    _logger.error("unrecoverable error", exc_info=error)
+    return error
 
 
 class Service:
