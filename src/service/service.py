@@ -331,7 +331,7 @@ class Service:
     Use the service in a ``with`` block, or call `start` and later `stop`.
     A service can be started once, and entered by one ``with`` block.
     A started service that is never stopped keeps the interpreter from
-    exiting.
+    exiting, unless it is a `daemon`.
 
     The worker runs tasks in rounds, one task at a time. New tasks run as
     soon as the worker is free, in queue order. A task that returns `REQUEUE`
@@ -361,6 +361,11 @@ class Service:
         Upper limit on the wait, in seconds.
     interval : float, default 0.5
         Seconds from the start of one scheduled round to the next.
+    daemon : bool, default False
+        Whether the worker and status threads are daemon threads. The
+        interpreter then exits without waiting for them, so a service that was
+        not stopped is cut off: running and queued tasks are lost, and
+        `teardown` does not run. Use ``with`` or `stop` for a clean exit.
 
     Raises
     ------
@@ -406,6 +411,7 @@ class Service:
         backoff: float = 0.5,
         max_backoff: float = 30.0,
         interval: float = 0.5,
+        daemon: bool = False,
     ):
         if max_failures < 1:
             raise ValueError("max_failures must be >= 1")
@@ -421,6 +427,7 @@ class Service:
         self.backoff = backoff
         self.max_backoff = max_backoff
         self.interval = interval
+        self.daemon = daemon
 
         self._status_lock = Lock()
         """Lock that keeps `_status` and `_statuses` in step."""
@@ -458,9 +465,17 @@ class Service:
         self._entered = False
         """Whether `__enter__` has been called."""
         name = type(self).__name__
-        self._worker = Thread(target=self._work, name=name)
+        self._worker = Thread(
+            target=self._work,
+            name=name,
+            daemon=daemon,
+        )
         """Thread that runs the tasks."""
-        self._notifier = Thread(target=self._deliver, name=f"{name}-status")
+        self._notifier = Thread(
+            target=self._deliver,
+            name=f"{name}-status",
+            daemon=daemon,
+        )
         """Thread that calls `on_status`, one status at a time, in order."""
 
     # ---- override these ----
@@ -1071,7 +1086,7 @@ class PollingService(Service):
     ----------
     interval : float, default 5.0
         Seconds from the start of one scheduled round to the next.
-    max_failures, failure_behavior, backoff, max_backoff
+    max_failures, failure_behavior, backoff, max_backoff, daemon
         See `Service`.
 
     Examples
@@ -1096,6 +1111,7 @@ class PollingService(Service):
         backoff: float = 0.5,
         max_backoff: float = 30.0,
         interval: float = 5.0,
+        daemon: bool = False,
     ):
         super().__init__(
             max_failures=max_failures,
@@ -1103,6 +1119,7 @@ class PollingService(Service):
             backoff=backoff,
             max_backoff=max_backoff,
             interval=interval,
+            daemon=daemon,
         )
 
     def poll(self) -> None:

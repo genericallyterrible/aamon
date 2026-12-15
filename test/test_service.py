@@ -51,6 +51,7 @@ from service.service import (
     FailureBehavior,
     InnerJoinException,
     PollingService,
+    Requeue,
     Service,
     ServiceCancelledException,
     State,
@@ -102,7 +103,7 @@ class Flaky:
         self,
         failures,
         exc_type: type[Exception] = ValueError,
-        result="ok",
+        result: str | Requeue = "ok",
     ):
         self.failures = failures
         self.exc_type: type[Exception] = exc_type
@@ -434,6 +435,7 @@ def test_constructor_signature():
         ("backoff", kw, 0.5),
         ("max_backoff", kw, 30.0),
         ("interval", kw, 0.5),
+        ("daemon", kw, False),
     ]
 
 
@@ -459,9 +461,19 @@ def test_thread_names_and_daemon_flag(make: MakeType):
     svc = make()
     assert svc._worker.name == "Recorder"
     assert svc._notifier.name == "Recorder-status"
-    # Non-daemon on purpose: see test_forgetting_stop_blocks_interpreter_exit.
+    # Non-daemon by default: see test_forgetting_stop_blocks_interpreter_exit.
     assert not svc._worker.daemon
     assert not svc._notifier.daemon
+    assert svc.daemon is False
+
+
+@pytest.mark.parametrize("daemon", [False, True])
+@pytest.mark.parametrize("cls", [Recorder, Poller])
+def test_daemon_sets_both_threads(cls, daemon: bool):
+    svc = cls(daemon=daemon)  # never started, so there is nothing to clean up
+    assert svc.daemon is daemon
+    assert svc._worker.daemon is daemon
+    assert svc._notifier.daemon is daemon
 
 
 def test_logger_name():
@@ -2088,7 +2100,7 @@ def test_requeue_starts_the_failure_count_over(make: MakeType):
 
 def test_requeue_clears_the_error(make: MakeType):
     svc = make(backoff=0, interval=60)
-    flaky = Flaky(1, result=REQUEUE)  # pyright: ignore[reportArgumentType]
+    flaky = Flaky(1, result=REQUEUE)
     svc.call(flaky)
     wait_until(lambda: svc.status.state is State.WAITING, message="waiting")
     status = svc.status
@@ -2248,6 +2260,7 @@ def test_polling_service_api():
     base = inspect.signature(Service.__init__).parameters
     assert list(params) == list(base)
     assert params["interval"].default == 5.0
+    assert params["daemon"].default is False
 
 
 def test_poll_runs_after_setup_and_before_tasks(make: MakeType):
@@ -2770,6 +2783,47 @@ def test_forgetting_stop_blocks_interpreter_exit():
             """,
             timeout=2,
         )
+
+
+def test_daemon_service_does_not_block_interpreter_exit():
+    result = run_python(
+        """
+        svc = service.Service(daemon=True)
+        svc.start()
+        svc.warm_up().result()
+        print("done")
+        """,
+        timeout=TIMEOUT,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "done"
+
+
+def test_daemon_service_is_cut_off_at_exit_without_teardown():
+    result = run_python(
+        """
+        import threading, time
+
+        running = threading.Event()
+
+        class Svc(service.Service):
+            def teardown(self):
+                print("teardown")
+
+            @service.background
+            def slow(self):
+                running.set()
+                time.sleep(30)
+
+        svc = Svc(daemon=True)
+        svc.start()
+        svc.slow()
+        running.wait()
+        """,
+        timeout=TIMEOUT,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "teardown" not in result.stdout
 
 
 def test_with_block_lets_interpreter_exit():
