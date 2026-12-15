@@ -19,11 +19,5 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = ["pytest>=9.2.0", "ruff>=0.17.7"]
 
-[[tool.uv.index]]
-name = "testpypi"
-url = "https://test.pypi.org/simple/"
-publish-url = "https://test.pypi.org/legacy/"
-explicit = true
-
 [tool.ruff.lint.per-file-ignores]
 "test/*.py" = ["B023"]
