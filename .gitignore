@@ -42,6 +42,7 @@ htmlcov/
 .nox/
 .coverage
 .coverage.*
+coverage/*
 .cache
 nosetests.xml
 coverage.xml
@@ -159,25 +160,6 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-# Custom
-login_credentials.*
-_reference/
+# Ruff
+.ruff_cache/
 
-#  Files open in Excel
-~$*
-
-# Coverage reports
-coverage/*
-
-# Notebooks
-*.ipynb
-
-# PyEnv local python version
-.python-version
-
-# Workflows using the API
-/data processes/*/*
-!/data processes/*/*.ipynb
-
-# Temporary files that are useful to have while working on a feature
-/research
