@@ -1,7 +1,7 @@
 [project]
-name = "service"
+name = "aamon"
 version = "0.1.0"
-description = "Add your description here"
+description = "Build classes with background workers and observable statuses."
 readme = "README.md"
 authors = [
     { name = "John Merkel", email = "dev.genericallyterrible@gmail.com" },
@@ -10,7 +10,7 @@ requires-python = ">=3.13"
 dependencies = []
 
 [project.scripts]
-service = "service:_example"
+aamon = "aamon:_example"
 
 [build-system]
 requires = ["uv_build>=0.13.1,<0.14.0"]
@@ -18,3 +18,9 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = ["pytest>=9.2.0"]
+
+[[tool.uv.index]]
+name = "testpypi"
+url = "https://test.pypi.org/simple/"
+publish-url = "https://test.pypi.org/legacy/"
+explicit = true

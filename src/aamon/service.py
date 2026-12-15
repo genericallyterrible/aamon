@@ -24,19 +24,38 @@ _logger = logging.getLogger(__name__)
 type _Task = Callable[[], object]
 
 
-class Requeue(Enum):
-    """The type of `REQUEUE`."""
+class Directive(Enum):
+    """What a task can return, instead of a result, to tell the service what
+    to do with it. The type of `REQUEUE` and `CANCEL`.
+
+    Attributes
+    ----------
+    REQUEUE
+        Give the task another turn later.
+    CANCEL
+        Cancel the task.
+    """
 
     REQUEUE = "requeue"
+    CANCEL = "cancel"
 
 
-REQUEUE: Final = Requeue.REQUEUE
+REQUEUE: Final = Directive.REQUEUE
 """Return this from a task to give it another turn later.
 
 It is not a failure: nothing is torn down, and the task's count of failed
 attempts starts over. The task waits for the next scheduled round. In a
 stopping service's final round, or after ``stop(drain=False)`` or `cancel`,
 the task's future is cancelled instead.
+"""
+
+CANCEL: Final = Directive.CANCEL
+"""Return this from a task to cancel it, for good and without a retry.
+
+Use it when the task finds that its work is no longer wanted or possible, and
+repeating it would not help. It is not a failure: nothing is torn down, it
+does not count as completed, and the task's count of failed attempts starts
+over. The task's future is cancelled, as when the service drops it.
 """
 
 
@@ -175,20 +194,44 @@ class ServiceCancelledException(BaseException):
     """
 
 
-class InnerJoinException(BaseException):
-    """Exception raised when `Service.join` is called on the worker thread.
+class Unrecoverable(BaseException):
+    """Wrapper that marks an `Exception` as one that must not be retried.
 
-    The worker can't wait for itself, so this is a programming error. A task
-    that raises it fails at once, and `failure_behavior` applies. Raised
-    anywhere else on the worker (`setup`, `PollingService.poll`, `teardown`, or
-    a future's done callback) it fails the service. Futures that receive the
-    error get a `RuntimeError` caused by this exception.
+    Raise it on the worker (in a task, `Service.setup`, `PollingService.poll`
+    or `Service.teardown`) around the error that explains the failure, for
+    example ``raise Unrecoverable(ValueError("bad input"))``.
+
+    The service unwraps it, so nothing outside the worker ever sees this
+    class: futures, `Status.error` and the log get `error` itself. A task that
+    raises it fails at once, without retries, and `failure_behavior` applies.
+    Raised anywhere else on the worker it fails the service.
+
+    Parameters
+    ----------
+    error : Exception
+        The error to report.
+
+    Raises
+    ------
+    TypeError
+        If `error` is not an `Exception`.
+
+    Attributes
+    ----------
+    error : Exception
+        The wrapped error.
 
     Notes
     -----
     It derives from `BaseException`, so ``except Exception`` in a task does
     not swallow it and the task is not retried. Don't catch it.
     """
+
+    def __init__(self, error: Exception):
+        if not isinstance(error, Exception):
+            raise TypeError("Unrecoverable must wrap an Exception")
+        super().__init__(error)
+        self.error = error
 
 
 class _Mode(IntEnum):
@@ -237,7 +280,7 @@ class _Round:
 
 
 def background[S: "Service", **P, R](
-    func: Callable[Concatenate[S, P], R | Requeue],
+    func: Callable[Concatenate[S, P], R | Directive],
 ) -> Callable[Concatenate[S, P], Future[R]]:
     """Make a `Service` method run on the worker thread.
 
@@ -249,13 +292,13 @@ def background[S: "Service", **P, R](
     func : callable
         The method to wrap. Its first argument must be a `Service` instance,
         so it cannot be a `staticmethod` or `classmethod`. It may return
-        `REQUEUE` to be called again later.
+        `REQUEUE` to be called again later, or `CANCEL` to be cancelled.
 
     Returns
     -------
     callable
         A method with the same parameters as `func` that returns a `Future`
-        for its result. The future never holds `REQUEUE`.
+        for its result. The future never holds a `Directive`.
 
     Raises
     ------
@@ -277,8 +320,9 @@ def background[S: "Service", **P, R](
     finishes, and its result is thrown away.
 
     The future is also cancelled if the service drops the task: on
-    ``stop(drain=False)`` or `Service.cancel`, or when the task returns
-    `REQUEUE` in the final round of a stopping service.
+    ``stop(drain=False)`` or `Service.cancel`, when the task returns `CANCEL`,
+    or when the task returns `REQUEUE` in the final round of a stopping
+    service.
     """
 
     @functools.wraps(func)
@@ -313,12 +357,10 @@ def _settle(
         future.set_exception(error)
 
 
-def _join_error(inner: InnerJoinException) -> RuntimeError:
-    """Log `inner`, and return the error to give to the affected futures."""
-    _logger.error("join() was called on the worker thread", exc_info=inner)
-    error = RuntimeError(str(inner))
-    error.__cause__ = inner
-    return error
+def _unwrap(fatal: Unrecoverable) -> Exception:
+    """Log the error inside `fatal`, and return it for the affected futures."""
+    _logger.error("unrecoverable error", exc_info=fatal.error)
+    return fatal.error
 
 
 class Service:
@@ -334,7 +376,8 @@ class Service:
     exiting, unless it is a `daemon`.
 
     The worker runs tasks in rounds, one task at a time. New tasks run as
-    soon as the worker is free, in queue order. A task that returns `REQUEUE`
+    soon as the worker is free, in queue order. A task that returns `CANCEL` is
+    finished with, and its future is cancelled. A task that returns `REQUEUE`
     waits for the next *scheduled* round, which is due `interval` after the
     last one started. New tasks don't bring it forward. A scheduled round
     takes the requeued tasks, then any new ones. If a round overruns, the
@@ -347,6 +390,10 @@ class Service:
     row, every task in the round still waiting for its turn gets the exception.
     A failure in a task counts against that task alone. In both cases
     `failure_behavior` then decides whether the whole service gives up.
+
+    A task that knows that retrying cannot help raises `Unrecoverable` around
+    its error. It is not retried, and `failure_behavior` applies at once. To
+    cancel a task without an error, return `CANCEL`.
 
     Parameters
     ----------
@@ -394,7 +441,7 @@ class Service:
     ...             self.conn = None
     ...
     ...     @background
-    ...     def send(self, message: str) -> None | Requeue:
+    ...     def send(self, message: str) -> None | Directive:
     ...         try:
     ...             self.conn.send(message)
     ...         except RateLimited:
@@ -613,9 +660,10 @@ class Service:
         RuntimeError
             If called from `on_status`, which would deadlock, or if the
             service was never started.
-        InnerJoinException
-            If called from the worker thread, which would deadlock. See
-            `InnerJoinException`.
+        Unrecoverable
+            If called from the worker thread, which would deadlock. It wraps a
+            `RuntimeError`, which is what the affected futures receive. See
+            `Unrecoverable`.
 
         Notes
         -----
@@ -630,10 +678,12 @@ class Service:
             )
         if current_thread() is self._worker:
             name = type(self).__name__
-            raise InnerJoinException(
-                f"{name}.join() was called on its own worker thread (by a task, "
-                f"setup(), poll(), teardown() or a done callback), which would "
-                f"deadlock."
+            raise Unrecoverable(
+                RuntimeError(
+                    f"{name}.join() was called on its own worker thread (by a "
+                    f"task, setup(), poll(), teardown() or a done callback), "
+                    f"which would deadlock."
+                )
             )
         deadline = None if timeout is None else time.monotonic() + timeout
         self._worker.join(timeout)
@@ -875,9 +925,9 @@ class Service:
             while jobs:
                 try:
                     _cancel(jobs.popleft().future)
-                except InnerJoinException as inner:
+                except Unrecoverable as fatal:
                     self._failed = True
-                    self._update(error=_join_error(inner))
+                    self._update(error=_unwrap(fatal))
                 except BaseException as e:
                     _logger.exception("done callback failed")
                     self._failed = True
@@ -902,11 +952,11 @@ class Service:
                 self._request(_Mode.CANCEL)  # the loop cancels the rest
                 if job:
                     _cancel(job.future)
-            except InnerJoinException as inner:
+            except Unrecoverable as fatal:
                 # From setup, poll, or a done callback. _turn handles a task's own.
-                error = _join_error(inner)
+                error = _unwrap(fatal)
                 self._fail_all(deque([job]) if job else jobs, error)
-                raise error from inner
+                raise error from None
             except BaseException as e:
                 self._fail_all(deque([job]) if job else jobs, e)
                 raise
@@ -941,7 +991,8 @@ class Service:
         Returns
         -------
         bool
-            True if the job asked for a `REQUEUE` that must be refused.
+            True if the job's future must be cancelled: the job returned
+            `CANCEL`, or asked for a `REQUEUE` that must be refused.
         """
         self.checkpoint()
         self._update(
@@ -951,8 +1002,8 @@ class Service:
         )
         try:
             result = job.task()
-        except InnerJoinException as inner:
-            error = _join_error(inner)
+        except Unrecoverable as fatal:
+            error = _unwrap(fatal)
             job.failures += 1
             self._handle_failure(error, job.failures, retry=False)
             _settle(job.future, error=error)
@@ -967,15 +1018,15 @@ class Service:
             return False
 
         job.failures = 0
-        requeue = result is REQUEUE
+        directive = result if isinstance(result, Directive) else None
         self._update(
-            completed=(self._status.completed + (0 if requeue else 1)),
+            completed=self._status.completed + (1 if directive is None else 0),
             consecutive_failures=0,
             error=None,
         )
-        if not requeue:
+        if directive is None:
             _settle(job.future, result)
-        elif self._round.final or self._aborting:
+        elif directive is CANCEL or self._round.final or self._aborting:
             return True
         else:
             self._waiting.append(job)
@@ -1057,8 +1108,8 @@ class Service:
         self._is_set_up, self._tearing_down = False, True
         try:
             self.teardown()
-        except InnerJoinException as inner:
-            raise _join_error(inner) from inner
+        except Unrecoverable as fatal:
+            raise _unwrap(fatal) from None
         except Exception:
             _logger.exception("teardown failed")
         finally:
@@ -1096,7 +1147,7 @@ class PollingService(Service):
     ...         self.states = self.client.list_jobs()
     ...
     ...     @background
-    ...     def wait_for(self, job_id: str) -> str | Requeue:
+    ...     def wait_for(self, job_id: str) -> str | Directive:
     ...         state = self.states.get(job_id, "running")
     ...         return REQUEUE if state == "running" else state
     >>> with Jobs(interval=10) as jobs:

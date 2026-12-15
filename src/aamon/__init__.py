@@ -1,10 +1,12 @@
+from .service import CANCEL as CANCEL
 from .service import REQUEUE as REQUEUE
+from .service import Directive as Directive
 from .service import FailureBehavior as FailureBehavior
 from .service import PollingService as PollingService
-from .service import Requeue as Requeue
 from .service import Service as Service
 from .service import State as State
 from .service import Status as Status
+from .service import Unrecoverable as Unrecoverable
 from .service import background as background
 
 
