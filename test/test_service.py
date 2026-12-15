@@ -47,6 +47,7 @@ import pytest
 
 import aamon.service as service_module
 from aamon.service import (
+    CANCEL,
     REQUEUE,
     Directive,
     FailureBehavior,
@@ -245,6 +246,14 @@ def check_history(statuses: list[Status], final: Status):
         assert s.consecutive_failures <= s.lifetime_failures
 
 
+def assert_join_error(error: BaseException | None):
+    """join() on the worker raises Unrecoverable(RuntimeError). Only the
+    RuntimeError is ever seen outside the worker."""
+    assert type(error) is RuntimeError
+    assert "own worker thread" in str(error)
+    assert error.__cause__ is None, "the wrapper must not leak as a cause"
+
+
 def started[T: Service](svc: T) -> T:
     """Start `svc` and return it."""
     svc.start()
@@ -406,6 +415,37 @@ def test_control_exceptions_are_not_exceptions(exc_type: type[BaseException]):
     """So ``except Exception`` in a task can't swallow them."""
     assert issubclass(exc_type, BaseException)
     assert not issubclass(exc_type, Exception)
+
+
+def test_directive_values():
+    assert [d.value for d in Directive] == ["requeue", "cancel"]
+    assert REQUEUE is Directive.REQUEUE
+    assert CANCEL is Directive.CANCEL
+    assert Directive("cancel") is CANCEL
+
+
+def test_unrecoverable_wraps_an_exception():
+    error = ValueError("x")
+    fatal = Unrecoverable(error)
+    assert fatal.error is error
+    assert fatal.args == (error,)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        KeyboardInterrupt(),
+        ServiceCancelledException(),
+        Unrecoverable(ValueError()),
+        "text",
+        None,
+    ],
+    ids=["keyboard_interrupt", "cancelled", "another_wrapper", "str", "none"],
+)
+def test_unrecoverable_refuses_anything_but_an_exception(bad):
+    """The wrapper exists to be unpacked into an Exception, so it must hold one."""
+    with pytest.raises(TypeError):
+        Unrecoverable(bad)  # type: ignore[arg-type]
 
 
 def test_public_service_api():
@@ -1251,7 +1291,7 @@ def test_forgiving_cancel_interrupts_the_task_and_stops(make: MakeType):
     assert svc.status.state is State.STOPPED
 
 
-def test_forgiving_carries_on_after_inner_join_in_a_task(make: MakeType):
+def test_forgiving_carries_on_after_join_in_a_task(make: MakeType):
     """The task fails at once, and failure_behavior applies."""
     svc = make(failure_behavior=FailureBehavior.FORGIVING)
     gate = Gate()
@@ -1260,8 +1300,7 @@ def test_forgiving_carries_on_after_inner_join_in_a_task(make: MakeType):
     joining = svc.call(svc.join)
     queued = svc.echo(1)
     gate.release.set()
-    error = joining.exception(TIMEOUT)
-    assert isinstance(error, RuntimeError)
+    assert_join_error(joining.exception(TIMEOUT))
     assert queued.result(TIMEOUT) == 1
     assert svc.status.lifetime_failures == 1
     assert finish(svc).state is State.STOPPED
@@ -1997,9 +2036,11 @@ def test_join_in_done_callback_fails_the_service_cleanly(
         assert future.result(TIMEOUT) == "held"
         assert svc.join(TIMEOUT)
     assert svc.status.state is State.FAILED
-    assert isinstance(svc.status.error, RuntimeError)
+    assert_join_error(svc.status.error)
     assert [a.exc_value for a in thread_exceptions] == [svc.status.error]
-    # assert any("join()" in r.getMessage() for r in caplog.records)
+    assert any(
+        r.exc_info and r.exc_info[1] is svc.status.error for r in caplog.records
+    ), "the unwrapped error should be logged"
 
 
 def test_exception_in_done_callback_is_logged_and_ignored(make: MakeType, caplog):
@@ -2204,6 +2245,408 @@ def test_caller_can_cancel_a_requeued_task(make: MakeType):
 
 
 # ---------------------------------------------------------------------------
+# CANCEL
+# ---------------------------------------------------------------------------
+
+
+def test_cancel_directive_cancels_the_future(make: MakeType):
+    svc = make()
+    calls = []
+    future = svc.call(lambda: calls.append(1) or CANCEL)
+    done, _ = concurrent.futures.wait([future], TIMEOUT)
+    assert done == {future}, "waiters must be woken"
+    assert future.cancelled()
+    with pytest.raises(CancelledError):
+        future.result(0)
+    assert calls == [1]
+    assert svc.events == ["setup"]  # not a failure, so nothing is torn down
+    assert svc.status.completed == 0  # nothing was completed
+    assert svc.status.lifetime_failures == 0
+    assert svc.status.error is None
+
+
+def test_cancel_directive_runs_done_callbacks(make: MakeType):
+    svc = make()
+    gate = Gate()
+    seen = []
+    holding = svc.hold(gate)
+    gate.wait_started()
+    future = svc.call(lambda: CANCEL)
+    future.add_done_callback(lambda f: seen.append(f.cancelled()))
+    gate.release.set()
+    holding.result(TIMEOUT)
+    wait_until(lambda: seen == [True], message="done callback")
+
+
+def test_cancel_directive_is_neither_retried_nor_requeued(make: MakeType):
+    svc = make(interval=0.01)
+    calls = []
+    future = svc.call(lambda: calls.append(1) or CANCEL)
+    assert concurrent.futures.wait([future], TIMEOUT).done
+    wait_until(lambda: svc.status.state is State.IDLE, message="nothing left to do")
+    time.sleep(0.1)  # several scheduled rounds
+    assert calls == [1]
+    assert svc.status.state is State.IDLE
+
+
+def test_cancel_directive_status_sequence(make: MakeType):
+    svc = make(interval=0.01)
+    wait_until(lambda: svc.status.state is State.IDLE, message="idle")
+    future = svc.call(lambda: CANCEL)
+    assert concurrent.futures.wait([future], TIMEOUT).done
+    wait_until(lambda: svc.status.state is State.IDLE, message="idle")
+    final = finish(svc)
+    check_history(svc.statuses, final)
+    assert [(s.state.value, s.stopping, s.completed) for s in svc.statuses] == [
+        ("pending", False, 0),
+        ("idle", False, 0),
+        ("working", False, 0),
+        ("idle", False, 0),
+        ("idle", True, 0),
+        ("stopped", True, 0),
+    ]
+
+
+def test_cancel_directive_clears_the_error(make: MakeType):
+    svc = make(backoff=0)
+    flaky = Flaky(1, result=CANCEL)
+    future = svc.call(flaky)
+    assert concurrent.futures.wait([future], TIMEOUT).done
+    assert future.cancelled()
+    assert flaky.calls == 2
+    status = svc.status
+    assert status.error is None
+    assert (status.completed, status.consecutive_failures) == (0, 0)
+    assert status.lifetime_failures == 1
+
+
+def test_cancel_directive_leaves_other_tasks_alone(make: MakeType):
+    svc = make()
+    gate = Gate()
+    holding = svc.hold(gate)
+    gate.wait_started()
+    cancelled = svc.call(lambda: CANCEL)
+    after = svc.echo("after")
+    gate.release.set()
+    assert holding.result(TIMEOUT) == "held"
+    assert after.result(TIMEOUT) == "after"
+    assert cancelled.cancelled()
+    assert svc.status.accepting
+    final = finish(svc)
+    assert final.state is State.STOPPED
+    assert final.completed == 2  # the cancelled task is not one of them
+    check_history(svc.statuses, final)
+
+
+def test_cancel_directive_after_requeue(make: MakeType):
+    svc = make(interval=0.01)
+    replies = iter([REQUEUE, REQUEUE, CANCEL])
+    calls = []
+
+    def task():
+        calls.append(1)
+        return next(replies)
+
+    future = svc.call(task)
+    assert concurrent.futures.wait([future], TIMEOUT).done
+    assert future.cancelled()
+    assert len(calls) == 3
+    assert svc.status.completed == 0
+
+
+def test_cancel_directive_in_the_final_round_of_a_drain(make: MakeType):
+    svc = make(interval=60)
+    replies = iter([REQUEUE, CANCEL])
+    future = svc.call(lambda: next(replies))
+    wait_until(lambda: svc.status.state is State.WAITING, message="waiting")
+    final = finish(svc)
+    assert final.state is State.STOPPED
+    assert future.cancelled()
+    assert final.completed == 0
+    check_history(svc.statuses, final)
+
+
+def test_cancel_directive_after_the_caller_cancelled_the_future(make: MakeType):
+    """Cancelling twice must not upset the future or the worker."""
+    svc = make()
+    gate = Gate()
+    future = svc.call(lambda: gate.release.wait(TIMEOUT) and CANCEL)
+    wait_until(lambda: svc.status.state is State.WORKING, message="working")
+    assert future.cancel()
+    gate.release.set()
+    assert svc.echo(1).result(TIMEOUT) == 1
+    assert future.cancelled()
+    assert svc.status.state is not State.FAILED
+
+
+@pytest.mark.parametrize("behavior", list(FailureBehavior))
+def test_cancel_directive_is_not_a_failure_for_either_behavior(
+    make: MakeType, behavior: FailureBehavior
+):
+    svc = make(failure_behavior=behavior)
+    cancelled = svc.call(lambda: CANCEL)
+    assert svc.echo(1).result(TIMEOUT) == 1
+    final = finish(svc)
+    assert cancelled.cancelled()
+    assert final.state is State.STOPPED
+    assert (final.completed, final.lifetime_failures) == (1, 0)
+
+
+def test_base_exception_in_done_callback_of_a_cancelled_task_crashes_with_that_error(
+    make: MakeType, thread_exceptions
+):
+    """The callback's error is what the crash reports. Unlike after a result, the
+    tasks still queued get that error instead of being cancelled, as when a
+    refused REQUEUE is cancelled: the job is already off the queue."""
+    svc = make()
+    gate = Gate()
+    error = Boom()
+
+    def callback(f):
+        raise error
+
+    future = svc.call(lambda: gate.release.wait(TIMEOUT) and CANCEL)
+    queued = svc.echo(1)
+    future.add_done_callback(callback)
+    gate.release.set()
+    assert svc.join(TIMEOUT)
+    assert future.cancelled()
+    assert queued.exception(TIMEOUT) is error
+    assert svc.status.state is State.FAILED
+    assert svc.status.error is error
+    assert [a.exc_value for a in thread_exceptions] == [error]
+
+
+# ---------------------------------------------------------------------------
+# Unrecoverable
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("behavior", list(FailureBehavior))
+def test_unrecoverable_in_a_task_is_not_retried(
+    make: MakeType, behavior: FailureBehavior
+):
+    svc = make(backoff=0, max_failures=5, failure_behavior=behavior)
+    calls = []
+    error = ValueError("fatal")
+
+    def task():
+        calls.append(1)
+        raise Unrecoverable(error)
+
+    assert svc.call(task).exception(TIMEOUT) is error
+    assert calls == [1]
+    assert svc.status.lifetime_failures == 1
+    assert error.__cause__ is None
+    assert svc.events[:2] == ["setup", "teardown"]  # failures still tear down
+
+
+def test_unrecoverable_gives_up_on_everything_when_strict(make: MakeType):
+    svc = make(backoff=0, max_failures=5, failure_behavior=FailureBehavior.STRICT)
+    gate = Gate()
+    svc.hold(gate)
+    gate.wait_started()
+    error = ValueError("fatal")
+
+    def task():
+        raise Unrecoverable(error)
+
+    failing = svc.call(task)
+    queued = svc.echo("never")
+    gate.release.set()
+    assert failing.exception(TIMEOUT) is error
+    assert svc.join(TIMEOUT)
+    assert queued.cancelled()
+    assert svc.status.state is State.FAILED
+    assert svc.status.error is error
+    with pytest.raises(queue.ShutDown):
+        svc.echo(1)
+
+
+def test_unrecoverable_fails_only_that_task_when_forgiving(make: MakeType):
+    svc = make(backoff=0, max_failures=5, failure_behavior=FailureBehavior.FORGIVING)
+    gate = Gate()
+    svc.hold(gate)
+    gate.wait_started()
+    error = ValueError("fatal")
+
+    def task():
+        raise Unrecoverable(error)
+
+    failing = svc.call(task)
+    queued = svc.echo("next")
+    gate.release.set()
+    assert failing.exception(TIMEOUT) is error
+    assert queued.result(TIMEOUT) == "next"
+    assert svc.status.accepting
+    final = finish(svc)
+    assert final.state is State.STOPPED
+    assert (final.completed, final.lifetime_failures) == (2, 1)
+    check_history(svc.statuses, final)
+
+
+def test_unrecoverable_counts_the_failures_before_it(make: MakeType):
+    svc = make(backoff=0, max_failures=5, failure_behavior=FailureBehavior.FORGIVING)
+    error = ValueError("fatal")
+    calls = []
+
+    def task():
+        calls.append(1)
+        if len(calls) < 3:
+            raise KeyError(len(calls))
+        raise Unrecoverable(error)
+
+    assert svc.call(task).exception(TIMEOUT) is error
+    assert len(calls) == 3
+    assert svc.status.lifetime_failures == 3
+
+
+def test_unrecoverable_is_not_swallowed_by_except_exception(make: MakeType):
+    svc = make(backoff=0, failure_behavior=FailureBehavior.FORGIVING)
+    error = ValueError("fatal")
+
+    def task():
+        try:
+            raise Unrecoverable(error)
+        except Exception:  # noqa: BLE001
+            return "swallowed"
+
+    assert svc.call(task).exception(TIMEOUT) is error
+
+
+def test_unrecoverable_never_reaches_the_outside(make: MakeType, caplog):
+    """Futures, statuses and the log all get the wrapped error."""
+    svc = make(backoff=0, failure_behavior=FailureBehavior.FORGIVING)
+    error = ValueError("fatal")
+
+    def task():
+        raise Unrecoverable(error)
+
+    with caplog.at_level(logging.ERROR, logger=service_module.__name__):
+        future = svc.call(task)
+        assert future.exception(TIMEOUT) is error
+        final = finish(svc)
+    assert type(future.exception(0)) is ValueError
+    assert final.error is error
+    for status in svc.statuses:
+        assert not isinstance(status.error, Unrecoverable)
+    for record in caplog.records:
+        if record.exc_info:
+            assert not isinstance(record.exc_info[1], Unrecoverable)
+    assert any(r.exc_info and r.exc_info[1] is error for r in caplog.records)
+
+
+def test_unrecoverable_status_sequence(make: MakeType):
+    svc = make(backoff=0, failure_behavior=FailureBehavior.FORGIVING)
+    wait_until(lambda: svc.status.state is State.IDLE, message="idle")
+
+    def task():
+        raise Unrecoverable(ValueError("fatal"))
+
+    svc.call(task).exception(TIMEOUT)
+    wait_until(lambda: svc.status.state is State.IDLE, message="idle")
+    final = finish(svc)
+    check_history(svc.statuses, final)
+    assert [brief(s) for s in svc.statuses] == [
+        ("pending", False, 0, 0, 0, None, False),
+        ("idle", False, 0, 0, 0, None, False),
+        ("working", False, 0, 0, 0, None, False),
+        # No backoff: the first failure is the last attempt.
+        ("working", False, 0, 1, 1, "ValueError", False),
+        ("idle", False, 0, 1, 1, "ValueError", False),
+        ("idle", True, 0, 1, 1, "ValueError", False),
+        ("stopped", True, 0, 1, 1, "ValueError", False),
+    ]
+
+
+def test_join_raises_unrecoverable_around_a_runtime_error_on_the_worker(
+    make: MakeType,
+):
+    """This is the public contract: join() reports its misuse as a wrapper."""
+    svc = make()
+
+    def task():
+        try:
+            svc.join()
+        except Unrecoverable as fatal:
+            return fatal.error
+        return None
+
+    error = svc.call(task).result(TIMEOUT)
+    assert_join_error(error)
+
+
+@pytest.mark.parametrize("where", ["setup", "poll", "teardown"])
+def test_unrecoverable_in_a_hook_fails_the_service(
+    make: MakeType, thread_exceptions, where: str
+):
+    """Like join() on the worker: no retry, queued tasks are cancelled, and the
+    wrapped error escapes the thread."""
+    error = OSError(f"fatal in {where}")
+    entered, release = threading.Event(), threading.Event()
+
+    def fatal():
+        entered.set()
+        assert release.wait(TIMEOUT)
+        raise Unrecoverable(error)
+
+    # Flaky(1) fails once, so that teardown runs after it.
+    svc = make(Poller, backoff=0, max_failures=3, **{f"{where}_hook": fatal})
+    future = svc.call(Flaky(1))
+    assert entered.wait(TIMEOUT)
+    queued = svc.echo(1)  # too late for the first round
+    release.set()
+    assert future.exception(TIMEOUT) is error
+    assert svc.join(TIMEOUT)
+    assert queued.cancelled()
+    status = svc.status
+    assert status.state is State.FAILED
+    assert status.error is error
+    assert error.__cause__ is None
+    assert status.lifetime_failures == (1 if where == "teardown" else 0)  # no retry
+    assert [a.exc_value for a in thread_exceptions] == [error]
+    check_history(svc.statuses, status)
+
+
+def test_unrecoverable_in_a_done_callback_fails_the_service(
+    make: MakeType, thread_exceptions
+):
+    svc = make()
+    gate = Gate()
+    error = OSError("fatal in callback")
+    future = svc.hold(gate)
+    queued = svc.echo(1)
+
+    def callback(f):
+        raise Unrecoverable(error)
+
+    future.add_done_callback(callback)
+    gate.release.set()
+    assert future.result(TIMEOUT) == "held"  # the result stands
+    assert svc.join(TIMEOUT)
+    assert queued.cancelled()
+    assert svc.status.state is State.FAILED
+    assert svc.status.error is error
+    assert [a.exc_value for a in thread_exceptions] == [error]
+
+
+def test_unrecoverable_in_final_teardown_fails_the_service(
+    make: MakeType, thread_exceptions
+):
+    error = OSError("fatal in teardown")
+
+    def teardown_hook():
+        raise Unrecoverable(error)
+
+    svc = make(teardown_hook=teardown_hook)
+    svc.warm_up().result(TIMEOUT)
+    finish(svc)
+    assert svc.status.state is State.FAILED
+    assert svc.status.error is error
+    assert [a.exc_value for a in thread_exceptions] == [error]
+
+
+# ---------------------------------------------------------------------------
 # Interval
 # ---------------------------------------------------------------------------
 
@@ -2315,6 +2758,17 @@ def test_task_requeues_until_the_polled_state_is_done(make: MakeType):
     assert svc.events == ["setup", "poll", "poll", "poll"]
 
 
+def test_task_cancels_when_the_polled_state_says_it_is_gone(make: MakeType):
+    replies = iter(["running", "gone"])
+    states: list[str] = []
+    svc = make(Poller, interval=0.01, poll_hook=lambda: states.append(next(replies)))
+    future = svc.call(lambda: REQUEUE if states[-1] == "running" else CANCEL)
+    assert concurrent.futures.wait([future], TIMEOUT).done
+    assert future.cancelled()
+    assert svc.events == ["setup", "poll", "poll"]
+    assert svc.status.completed == 0
+
+
 def test_poll_failure_is_retried_after_a_fresh_setup(make: MakeType):
     svc = make(Poller, backoff=0, poll_hook=Flaky(1))
     assert svc.echo(1).result(TIMEOUT) == 1
@@ -2386,7 +2840,7 @@ def test_cancel_interrupts_poll(make: MakeType):
 def test_join_in_poll_fails_the_service(make: MakeType, thread_exceptions):
     svc = make(Poller, poll_hook=lambda: svc.join())
     error = svc.echo(1).exception(TIMEOUT)
-    assert isinstance(error, RuntimeError)
+    assert_join_error(error)
     assert svc.join(TIMEOUT)
     assert svc.status.state is State.FAILED
     assert [a.exc_value for a in thread_exceptions] == [error]
@@ -2444,8 +2898,7 @@ def test_join_on_the_worker_fails_the_service(
     queued = svc.echo(1)  # too late for the first round
     release.set()
     error = future.exception(TIMEOUT)
-    assert isinstance(error, RuntimeError)
-    assert "own worker thread" in str(error)
+    assert_join_error(error)
     assert svc.join(TIMEOUT)
     assert queued.cancelled()
     status = svc.status
