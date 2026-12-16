@@ -1,6 +1,6 @@
 [project]
 name = "aamon"
-version = "0.1.0"
+version = "0.1.1"
 description = "A scaffold for building classes with background workers and observable statuses."
 readme = "README.md"
 authors = [
