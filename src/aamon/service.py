@@ -1,28 +1,31 @@
 """Background services that run queued tasks on a single worker thread.
 
 `Service` runs tasks one at a time and retries failures. `PollingService`
-adds a shared poll before each round, for work that is best done in
-batches.
+adds a shared poll before each round, for work that is best done in batches.
+Tasks may be ``async def``: the worker then runs other tasks while await.
 """
 
 from __future__ import annotations
 
+import asyncio
 import functools
+import inspect
 import logging
 import math
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum, StrEnum
 from queue import Queue, ShutDown
 from threading import TIMEOUT_MAX, Condition, Lock, RLock, Thread, current_thread
-from typing import Concatenate, Final, Self
+from typing import Any, Concatenate, Final, Self, overload
 
 _logger = logging.getLogger(__name__)
 
-type _Task = Callable[[], object]
+type _Outcome = tuple[object, BaseException | None]
+"""The result of an async attempt, and the error it raised, if any."""
 
 
 class Directive(Enum):
@@ -243,13 +246,33 @@ class _Mode(IntEnum):
 
 
 @dataclass(slots=True)
-class _Job:
-    """A queued task."""
+class _BaseJob:
+    """What every queued task carries. Use `_SyncJob` or `_AsyncJob`."""
 
     future: Future
-    task: _Task
-    failures: int = 0
+    failures: int = field(default=0, kw_only=True)
     """Failed attempts since the task last ran cleanly."""
+    final: bool = field(default=False, kw_only=True)
+    """Whether the current turn refuses `REQUEUE`."""
+    error: BaseException | None = field(default=None, kw_only=True)
+    """The error of the last failed attempt."""
+
+
+@dataclass(slots=True)
+class _SyncJob(_BaseJob):
+    """A queued ``def`` task."""
+
+    task: Callable[[], object]
+
+
+@dataclass(slots=True)
+class _AsyncJob(_BaseJob):
+    """A queued ``async def`` task."""
+
+    task: Callable[[], Coroutine[Any, Any, object]]
+
+
+type _Job = _SyncJob | _AsyncJob
 
 
 @dataclass(slots=True)
@@ -266,8 +289,49 @@ class _Round:
     """Failed preparations in a row."""
 
 
+@dataclass(slots=True)
+class _Recovery:
+    """What to do after a failure, once nothing is running. Worker only."""
+
+    retry_at: float = -math.inf
+    """The `time.monotonic` value at which to carry on."""
+    wait: bool = False
+    """Whether anything is going to be retried, after a backoff."""
+    preparing: bool = False
+    """Whether preparation failed, so every job in the round is affected."""
+    retries: deque[_Job] = field(default_factory=deque)
+    """Failed jobs to run again."""
+    failed: deque[tuple[_Job, BaseException]] = field(default_factory=deque)
+    """Jobs that are out of attempts, to be given their error."""
+
+
+async def _capture(awaitable: Awaitable[object]) -> _Outcome:
+    """Await, and return the outcome instead of raising it.
+
+    This keeps `KeyboardInterrupt` and `SystemExit` from escaping through the
+    event loop, so that they reach the worker like any other error.
+    """
+    try:
+        return await awaitable, None
+    except BaseException as e:  # noqa: BLE001
+        return None, e
+
+
+# The async overload must be first: the other one also matches ``async def``.
+@overload
+def background[S: "Service", **P, R](
+    func: Callable[Concatenate[S, P], Coroutine[Any, Any, R | Directive]],
+) -> Callable[Concatenate[S, P], Future[R]]: ...
+@overload
 def background[S: "Service", **P, R](
     func: Callable[Concatenate[S, P], R | Directive],
+) -> Callable[Concatenate[S, P], Future[R]]: ...
+
+
+def background[S: "Service", **P, R](
+    func: Callable[
+        Concatenate[S, P], R | Directive | Coroutine[Any, Any, R | Directive]
+    ],
 ) -> Callable[Concatenate[S, P], Future[R]]:
     """Make a `Service` method run on the worker thread.
 
@@ -283,9 +347,10 @@ def background[S: "Service", **P, R](
     Parameters
     ----------
     func : callable
-        The method to wrap. Its first argument must be a `Service` instance,
-        so it cannot be a `staticmethod` or `classmethod`. It may return
-        `REQUEUE` or `CANCEL` in place of a result.
+        The method to wrap, which may be ``async def``. Its first argument
+        must be a `Service` instance, so it cannot be a `staticmethod` or
+        `classmethod`. It may return `REQUEUE` or `CANCEL` in place of a
+        result.
 
     Returns
     -------
@@ -303,12 +368,19 @@ def background[S: "Service", **P, R](
     Warnings
     --------
     Waiting on a future from inside a task of the same service deadlocks.
+    An ``async def`` task that awaits one (with `asyncio.wrap_future`) can
+    also deadlock, when a failure or a polling schedule holds the new task
+    back.
     """
 
     @functools.wraps(func)
     def enqueue(self: S, /, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
         future: Future[R] = Future()
-        self._submit(_Job(future, functools.partial(func, self, *args, **kwargs)))
+        if inspect.iscoroutinefunction(func):
+            job = _AsyncJob(future, functools.partial(func, self, *args, **kwargs))
+        else:
+            job = _SyncJob(future, functools.partial(func, self, *args, **kwargs))
+        self._submit(job)
         return future
 
     return enqueue
@@ -480,10 +552,15 @@ class Service:
         self._statuses.put(self._status)  # report the initial status
 
         self._wake = Condition()
-        """Guards `_inbox` and `_mode`, and wakes the worker."""
+        """Guards `_inbox`, `_mode`, `_poked`, and `_loop`. Can wake the worker."""
         self._inbox: deque[_Job] = deque()
         """New jobs, which have not had a turn."""
         self._mode = _Mode.RUN
+        """Current execution mode of the service."""
+        self._poked = False
+        """Set, with `_wake` held, when the worker has something to look at."""
+        self._loop: asyncio.AbstractEventLoop | None = None
+        """The worker's event loop, made when first needed. Set with `_wake` held"""
 
         # Worker only.
         self._round = _Round()
@@ -498,12 +575,25 @@ class Service:
         """Whether `setup` has run, successfully or not."""
         self._tearing_down = False
         """Whether `teardown` is running."""
+        # Async
+        self._woken = asyncio.Event()
+        """Ends a wait that is running the event loop."""
+        self._running: dict[asyncio.Task[_Outcome], _AsyncJob] = {}
+        """Async tasks that have started and not finished."""
+        self._finished: deque[tuple[_AsyncJob, object, BaseException | None]] = deque()
+        """Outcomes of async tasks that are still to be dealt with."""
+        self._preparing: asyncio.Task[_Outcome] | None = None
+        """The async `setup` or `poll` that is running."""
+        self._recovery: _Recovery | None = None
+        """Set after a failure, until the worker has dealt with it."""
+        # Startup
         self._start_lock = RLock()
         """Makes `start` and `__enter__` atomic. Reentrant, as one calls the other."""
         self._started = False
         """Whether `start` has been called."""
         self._entered = False
         """Whether `__enter__` has been called."""
+        # Threads
         name = type(self).__name__
         self._worker = Thread(
             target=self._work,
@@ -520,8 +610,8 @@ class Service:
 
     # ---- override these ----
 
-    def setup(self) -> None:
-        """Prepare whatever the tasks need.
+    def setup(self) -> Coroutine[Any, Any, None] | None:
+        """Prepare whatever the tasks need. May be ``async def``.
 
         Runs on the worker before the first attempt, and again before the
         next attempt after any failure. The default does nothing.
@@ -532,8 +622,8 @@ class Service:
             Any `Exception` counts as a failed attempt.
         """
 
-    def teardown(self) -> None:
-        """Release whatever `setup` acquired.
+    def teardown(self) -> Coroutine[Any, Any, None] | None:
+        """Release whatever `setup` acquired. May be ``async def``
 
         Runs on the worker after every failed attempt and when the service
         stops, but only if `setup` has run. It must cope with a `setup` that
@@ -621,16 +711,18 @@ class Service:
 
         See Also
         --------
-        cancel : Stop and also interrupt the running task.
+        cancel : Stop and also interrupt any running tasks.
         join : Wait for the service to stop.
         """
         self._request(_Mode.DRAIN if drain else _Mode.ABORT)
 
     def cancel(self) -> None:
-        """Stop without draining, and interrupt the running task.
+        """Stop without draining, and interrupt any running tasks.
 
-        This is ``stop(drain=False)``, but `checkpoint` and `sleep` in the
-        running task also raise `ServiceCancelledException`.
+        This is ``stop(drain=False)``, but `checkpoint` and `sleep` in a
+        running task also raise `ServiceCancelledException`, and async tasks,
+        `setup` and `poll` are cancelled where they await, as by
+        `asyncio.Task.cancel`.
         """
         self._request(_Mode.CANCEL)
 
@@ -742,6 +834,9 @@ class Service:
     def sleep(self, seconds: float) -> None:
         """Wait, unless `cancel` interrupts the wait.
 
+        This blocks every task. In an ``async def`` task, use
+        ``await asyncio.sleep(seconds)`` instead.
+
         Parameters
         ----------
         seconds : float
@@ -791,7 +886,9 @@ class Service:
             self._mode = max(self._mode, mode)
             # Published before the worker can see the new mode and exit.
             self._update(stopping=True)
-            self._wake.notify_all()
+            if self._mode is _Mode.CANCEL and self._loop:
+                self._loop.call_soon_threadsafe(self._cancel_running)
+            self._notify()
 
     def _update(self, **changes) -> None:
         """Apply `changes` to the status, and queue it for `on_status` if it changed."""
@@ -837,30 +934,87 @@ class Service:
                     f"before queuing tasks"
                 )
             self._inbox.append(job)
-            self._wake.notify_all()
+            self._notify()
+
+    def _notify(self) -> None:
+        """Wake the worker. Called with `_wake` held."""
+        self._poked = True
+        self._wake.notify_all()
+        if self._loop:
+            self._loop.call_soon_threadsafe(self._woken.set)
+
+    def _event_loop(self) -> asyncio.AbstractEventLoop:
+        """Return the worker's event loop, making it if need be."""
+        if self._loop is None:
+            loop = asyncio.new_event_loop()
+            with self._wake:
+                self._loop = loop
+        return self._loop
+
+    def _pause(self, timeout: float | None, until: Callable[[], object]) -> None:
+        """Wait until `until` is true or `timeout` passes, running async tasks."""
+        if self._loop is None:
+            with self._wake:
+                self._wake.wait_for(until, timeout)
+        else:
+            self._loop.run_until_complete(self._pause_async(timeout, until))
+
+    async def _pause_async(
+        self, timeout: float | None, until: Callable[[], object]
+    ) -> None:
+        """The part of `_pause` that runs on the event loop."""
+        try:
+            async with asyncio.timeout(timeout):
+                while True:
+                    self._woken.clear()
+                    if until():
+                        return
+                    await self._woken.wait()
+        except TimeoutError:
+            pass
+
+    def _breathe(self) -> None:
+        """Let async tasks that are ready take a step."""
+        if not self._running:
+            return
+
+        assert self._loop is not None
+        self._loop.run_until_complete(asyncio.sleep(0))
 
     def _next_round(self) -> bool:
         """Wait until a round can start, then set up `_round`.
+
+        Returns early, without a new round, if an async task finishes.
 
         Returns
         -------
         bool
             False if the service is stopping and there is nothing left to do.
         """
-        with self._wake:
-            while self._mode is _Mode.RUN:
+        while not self._finished:
+            with self._wake:
+                self._poked = False
                 pending = bool(self._inbox or self._waiting)
-                if pending:
+                delay = None
+                if self._mode is not _Mode.RUN:
+                    if pending:
+                        break
+                    if not self._running:
+                        return False
+                    state = State.WORKING
+                elif pending:
                     delay = min(self._next_start() - time.monotonic(), TIMEOUT_MAX)
                     if delay <= 0:
                         break
-                    status = State.WAITING
+                    state = State.WORKING if self._running else State.WAITING
                 else:
-                    delay = None
-                    status = State.IDLE
-                self._update(state=status, retry_at=None)
-                self._wake.wait(delay)
+                    state = State.WORKING if self._running else State.IDLE
+                self._update(state=state, retry_at=None)
+            self._pause(delay, lambda: self._poked or self._finished)
+        else:
+            return True
 
+        with self._wake:
             now = time.monotonic()
             final = self._mode is not _Mode.RUN
             jobs: deque[_Job] = deque()
@@ -871,7 +1025,7 @@ class Service:
             jobs.extend(self._inbox)
             self._inbox.clear()
             self._round = _Round(jobs, final=final)
-            return bool(jobs)
+            return True
 
     def _work(self) -> None:
         """Run rounds until no tasks are left, then shut the service down.
@@ -883,8 +1037,15 @@ class Service:
         """
         try:
             try:
-                while self._next_round():
-                    self._run_round()
+                while True:
+                    self._collect()
+                    if self._recovery:
+                        self._recover()
+                    elif self._round.jobs:
+                        self._step()
+                        self._breathe()
+                    elif not self._next_round():
+                        break
             finally:
                 self._shut_down()
         except BaseException as e:
@@ -899,10 +1060,44 @@ class Service:
             self._statuses.shutdown()  # the notifier delivers what's left
 
     def _shut_down(self) -> None:
-        """Refuse new tasks, cancel any left over, and run `teardown` if needed."""
+        """Refuse new tasks, cancel any left over, and run `teardown` if needed.
+
+        Async tasks that are still running, after a crash, are left to finish.
+        """
         self._request(_Mode.ABORT)
         self._cancel_queued()  # only finds any after a crash
-        self._teardown_if_needed()
+        while self._recovery or self._running or self._finished:
+            try:
+                self._abandon_recovery()
+                self._pause(None, lambda: self._finished or not self._running)
+                self._collect()
+            except BaseException as e:
+                _logger.exception("task failed during shutdown")
+                self._failed = True
+                self._update(error=e)
+        try:
+            self._teardown_if_needed()
+        finally:
+            self._close_loop()
+
+    def _close_loop(self) -> None:
+        """Finish off anything tasks left on the event loop, and close it."""
+        with self._wake:
+            loop, self._loop = self._loop, None
+        if loop is None:
+            return
+        try:
+            leftover = asyncio.all_tasks(loop)
+            for task in leftover:
+                task.cancel()
+            if leftover:
+                loop.run_until_complete(
+                    asyncio.gather(*leftover, return_exceptions=True)
+                )
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.run_until_complete(loop.shutdown_default_executor())
+        finally:
+            loop.close()
 
     def _cancel_queued(self) -> None:
         """Cancel every job that is still queued.
@@ -922,33 +1117,32 @@ class Service:
                     self._failed = True
                     self._update(error=e)
 
-    def _run_round(self) -> None:
-        """Give each job in the round a turn, retrying failures in place."""
+    def _step(self) -> None:
+        """Deal with the next job in the round, or prepare for it."""
         jobs = self._round.jobs
-        while jobs:
-            job = None
-            try:
-                if self._aborting or jobs[0].future.cancelled():
-                    _cancel(jobs.popleft().future)
-                elif not self._round.ready:
-                    self._prepare()
-                else:
-                    job = jobs.popleft()
-                    if self._turn(job):
-                        refused, job = job, None  # the handlers must not touch it
-                        _cancel(refused.future)
-            except ServiceCancelledException:
-                self._request(_Mode.CANCEL)  # the loop cancels the rest
-                if job:
-                    _cancel(job.future)
-            except Unrecoverable as fatal:
-                # From setup, poll, or a done callback. _turn handles a task's own.
-                error = _unwrap(fatal)
-                self._fail_all(deque([job]) if job else jobs, error)
-                raise error from None
-            except BaseException as e:
-                self._fail_all(deque([job]) if job else jobs, e)
-                raise
+        job = None
+        try:
+            if self._aborting or jobs[0].future.cancelled():
+                _cancel(jobs.popleft().future)
+            elif not self._round.ready:
+                self._prepare()
+            else:
+                job = jobs.popleft()
+                if self._attempt(job):
+                    refused, job = job, None  # the handlers must not touch it
+                    _cancel(refused.future)
+        except ServiceCancelledException:
+            self._request(_Mode.CANCEL)  # the next steps cancel the rest
+            if job:
+                _cancel(job.future)
+        except Unrecoverable as fatal:
+            # From setup, poll, or a done callback. _finish handles a task's own.
+            error = _unwrap(fatal)
+            self._fail_all(deque([job]) if job else jobs, error)
+            raise error from None
+        except BaseException as e:
+            self._fail_all(deque([job]) if job else jobs, e)
+            raise
 
     def _prepare(self) -> None:
         """Make one attempt to get ready for the next turn."""
@@ -965,8 +1159,11 @@ class Service:
         except Exception as e:
             _logger.exception("preparation failed")
             current.failures += 1
-            if self._handle_failure(e, current.failures):
-                self._fail_all(current.jobs, e)
+            recovery = self._handle_failure(e, current.failures)
+            recovery.preparing = True
+            if current.failures >= self.max_failures:
+                while current.jobs:
+                    recovery.failed.append((current.jobs.popleft(), e))
                 current.failures = 0
             return
         if current.failures:
@@ -974,14 +1171,13 @@ class Service:
             self._update(consecutive_failures=0, error=None)
         current.ready = True
 
-    def _turn(self, job: _Job) -> bool:
-        """Make one attempt at a job, and deal with the outcome.
+    def _attempt(self, job: _Job) -> bool:
+        """Start an attempt at a job. A plain one also finishes here.
 
         Returns
         -------
         bool
-            True if the job's future must be cancelled: the job returned
-            `CANCEL`, or asked for a `REQUEUE` that must be refused.
+            True if the job's future must be cancelled. See `_finish`.
         """
         self.checkpoint()
         self._update(
@@ -989,37 +1185,112 @@ class Service:
             retry_at=None,
             consecutive_failures=job.failures,
         )
+        job.final = self._round.final
+        if isinstance(job, _AsyncJob):
+            loop = self._event_loop()
+            coroutine = job.task()
+            task = loop.create_task(_capture(coroutine))
+            self._running[task] = job
+            task.add_done_callback(functools.partial(self._on_task_done, coroutine))
+            return False
         try:
             result = job.task()
-        except Unrecoverable as fatal:
-            error = _unwrap(fatal)
-            job.failures += 1
-            self._handle_failure(error, job.failures, retry=False)
-            _settle(job.future, error=error)
+        except (Exception, Unrecoverable, ServiceCancelledException) as e:  # noqa: BLE001
+            return self._finish(job, None, e)
+        return self._finish(job, result, None)
+
+    def _on_task_done(
+        self,
+        coroutine: Coroutine[Any, Any, object],
+        task: asyncio.Task[_Outcome],
+    ) -> None:
+        """Set an async task's outcome aside for the worker. Runs on the loop."""
+        job = self._running.pop(task)
+        if task.cancelled():  # before it could start
+            coroutine.close()
+            result, error = None, asyncio.CancelledError()
+        else:
+            result, error = task.result()
+        self._finished.append((job, result, error))
+        self._woken.set()
+
+    def _cancel_running(self) -> None:
+        """Cancel whatever is awaiting. Runs on the event loop."""
+        for task in (*self._running, self._preparing):
+            if task:
+                task.cancel()
+
+    def _collect(self) -> None:
+        """Deal with the async tasks that have finished."""
+        while self._finished:
+            job, result, error = self._finished.popleft()
+            try:
+                if self._finish(job, result, error):
+                    refused, job = job, None
+                    _cancel(refused.future)
+            except Unrecoverable as fatal:  # from a done callback
+                error = _unwrap(fatal)
+                self._fail_all(deque([job]) if job else self._round.jobs, error)
+                raise error from None
+            except BaseException as e:
+                self._fail_all(deque([job]) if job else self._round.jobs, e)
+                raise
+
+    def _finish(self, job: _Job, result: object, error: BaseException | None) -> bool:
+        """Deal with the outcome of an attempt.
+
+        Returns
+        -------
+        bool
+            True if the job's future must be cancelled: the job returned
+            `CANCEL`, was cancelled, or asked for a `REQUEUE` that must be
+            refused.
+
+        Raises
+        ------
+        BaseException
+            `error`, if it is one that crashes the worker.
+        """
+        if isinstance(error, ServiceCancelledException):
+            self._request(_Mode.CANCEL)
+            return True
+        if isinstance(job, _AsyncJob) and isinstance(error, asyncio.CancelledError):
+            return True
+        if isinstance(error, Unrecoverable):
+            self._fail_job(job, _unwrap(error), retry=False)
             return False
-        except Exception as e:
-            _logger.exception("task failed")
-            job.failures += 1
-            if self._handle_failure(e, job.failures) or self._aborting:
-                _settle(job.future, error=e)
-            else:
-                self._round.jobs.appendleft(job)  # it goes again before the others
+        if isinstance(error, Exception):
+            _logger.error("task failed", exc_info=error)
+            self._fail_job(job, error)
             return False
+        if error is not None:
+            raise error
 
         job.failures = 0
         directive = result if isinstance(result, Directive) else None
-        self._update(
-            completed=self._status.completed + (1 if directive is None else 0),
-            consecutive_failures=0,
-            error=None,
-        )
+        changes = {
+            "completed": self._status.completed + (1 if directive is None else 0)
+        }
+        if not self._recovery:  # don't hide a failure that is being dealt with
+            changes |= {"consecutive_failures": 0, "error": None}
+        self._update(**changes)
         if directive is None:
             _settle(job.future, result)
-        elif directive is CANCEL or self._round.final or self._aborting:
+        elif directive is CANCEL or job.final or self._aborting:
             return True
         else:
             self._waiting.append(job)
         return False
+
+    def _fail_job(self, job: _Job, error: Exception, *, retry: bool = True) -> None:
+        """Count a failed attempt against `job`, and set it aside."""
+        job.failures += 1
+        job.error = error
+        recovery = self._handle_failure(error, job.failures, retry=retry)
+        if retry and job.failures < self.max_failures and not self._aborting:
+            recovery.retries.append(job)
+        else:
+            recovery.failed.append((job, error))
 
     def _fail_all(self, jobs: deque[_Job], error: BaseException) -> None:
         """Give `error` to every job in `jobs`, emptying it."""
@@ -1032,8 +1303,8 @@ class Service:
         failures: int,
         *,
         retry: bool = True,
-    ) -> bool:
-        """Record a failed attempt, tear down, and wait if there will be a retry.
+    ) -> _Recovery:
+        """Record a failed attempt, give up if that was the last one.
 
         An abort cuts the wait short.
 
@@ -1048,8 +1319,8 @@ class Service:
 
         Returns
         -------
-        bool
-            True if that was the last attempt.
+        _Recovery
+            What `_recover` is to do about it.
         """
         can_retry = retry and failures < self.max_failures
         # The exponent is capped so that the float can't overflow.
@@ -1063,31 +1334,104 @@ class Service:
             "lifetime_failures": self._status.lifetime_failures + 1,
             "error": error,
         }
+        if not self._recovery:
+            self._recovery = _Recovery()
+        recovery = self._recovery
         if can_retry:
-            self._update(state=State.BACKOFF, retry_at=retry_at, **counts)
+            recovery.wait = True
+            recovery.retry_at = max(recovery.retry_at, retry_at)
+            self._update(state=State.BACKOFF, retry_at=recovery.retry_at, **counts)
         else:
             strict = self.failure_behavior is FailureBehavior.STRICT
             self._failed = self._failed or strict
             self._update(**counts)
             if strict:
                 self._request(_Mode.ABORT)
+        return recovery
 
-        self._teardown_if_needed()
+    def _recover(self) -> None:
+        """Let running tasks finish, tear down, and wait out the backoff.
 
-        if not can_retry:
-            return True
+        An abort cuts the wait short.
+        """
 
-        with self._wake:
-            deadline = max(0.0, retry_at - time.monotonic())
-            self._wake.wait_for(lambda: self._aborting, deadline)
-        return False
+        recovery = self._recovery
+        if recovery is None:
+            msg = "_recover expects self._recovery exists!"
+            raise RuntimeError(msg)
+        try:
+            while self._running or self._finished:
+                self._pause(None, lambda: self._finished)
+                self._collect()
+            self._teardown_if_needed()
+            while recovery.failed:
+                job, error = recovery.failed.popleft()
+                _settle(job.future, error=error)
+            if recovery.wait:
+                delay = max(0.0, recovery.retry_at - time.monotonic())
+                self._pause(delay, lambda: self._aborting)
+            if not self._aborting:
+                self._round.jobs.extendleft(reversed(recovery.retries))
+                recovery.retries.clear()
+            self._abandon_recovery()
+        except BaseException as e:
+            affected = deque(job for job, _ in recovery.failed)
+            affected.extend(recovery.retries)
+            if recovery.preparing:
+                affected.extend(self._round.jobs)
+                self._round.jobs.clear()
+            self._recovery = None
+            self._fail_all(affected, e)
+            raise
+
+    def _abandon_recovery(self) -> None:
+        """Give every job still set aside its error, and end the recovery."""
+        recovery = self._recovery
+        if not recovery:
+            return
+        while recovery.failed:
+            job, error = recovery.failed.popleft()
+            _settle(job.future, error=error)
+        while recovery.retries:
+            job = recovery.retries.popleft()
+            _settle(job.future, error=job.error)
+        self._recovery = None
+
+    def _call(
+        self,
+        func: Callable[[], Coroutine[Any, Any, None] | None],
+        *,
+        cancellable: bool = True,
+    ) -> None:
+        """Call `setup`, `teardown` or `poll`, awaiting it if it is async."""
+        result = func()
+        if not inspect.isawaitable(result):
+            return
+        task = self._event_loop().create_task(_capture(result))
+        if cancellable:
+            self._preparing = task
+            if self._mode is _Mode.CANCEL:
+                task.cancel()
+        try:
+            assert self._loop is not None
+            _, error = self._loop.run_until_complete(task)
+        except asyncio.CancelledError as e:  # before it could start
+            if inspect.iscoroutine(result):
+                result.close()
+            error = e
+        finally:
+            self._preparing = None
+        if isinstance(error, asyncio.CancelledError) and self._mode is _Mode.CANCEL:
+            raise ServiceCancelledException
+        if error is not None:
+            raise error
 
     def _ensure_set_up(self) -> None:
         """Run `setup` if it has not run since the last teardown."""
         if self._is_set_up:
             return
         self._is_set_up = True  # even if setup() fails part way
-        self.setup()
+        self._call(self.setup)
 
     def _teardown_if_needed(self) -> None:
         """Run `teardown` if `setup` has run, logging any `Exception` it raises."""
@@ -1096,7 +1440,7 @@ class Service:
         self._round.ready = False
         self._is_set_up, self._tearing_down = False, True
         try:
-            self.teardown()
+            self._call(self.teardown, cancellable=False)
         except Unrecoverable as fatal:
             raise _unwrap(fatal) from None
         except Exception:
@@ -1163,8 +1507,11 @@ class PollingService(Service):
             daemon=daemon,
         )
 
-    def poll(self) -> None:
-        """Fetch the state that tasks share.
+    def poll(self) -> Coroutine[Any, Any, None] | None:
+        """Fetch the state that tasks share. May be ``async def``.
+
+        Async tasks from earlier rounds may still be running, and can see the
+        new state when they resume.
 
         Runs on the worker, after `setup`. `checkpoint` and `sleep` work
         here. The default does nothing.
@@ -1179,4 +1526,4 @@ class PollingService(Service):
         return self._due  # new tasks wait too, so none sees stale state
 
     def _refresh(self) -> None:
-        self.poll()
+        self._call(self.poll)
