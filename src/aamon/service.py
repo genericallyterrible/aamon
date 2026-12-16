@@ -1,7 +1,8 @@
 """Background services that run queued tasks on a single worker thread.
 
-See `Service` for how to use them, and `PollingService` for work that is best
-done in batches. Requires Python 3.13 or later.
+`Service` runs tasks one at a time and retries failures. `PollingService`
+adds a shared poll before each round, for work that is best done in
+batches.
 """
 
 from __future__ import annotations
@@ -25,15 +26,14 @@ type _Task = Callable[[], object]
 
 
 class Directive(Enum):
-    """What a task can return, instead of a result, to tell the service what
-    to do with it. The type of `REQUEUE` and `CANCEL`.
+    """What a task returns, in place of a result, to direct the service.
 
     Attributes
     ----------
     REQUEUE
         Give the task another turn later.
     CANCEL
-        Cancel the task.
+        Drop the task, cancelling its future.
     """
 
     REQUEUE = "requeue"
@@ -41,21 +41,19 @@ class Directive(Enum):
 
 
 REQUEUE: Final = Directive.REQUEUE
-"""Return this from a task to give it another turn later.
+"""Return from a task to give it another turn in the next scheduled round.
 
-It is not a failure: nothing is torn down, and the task's count of failed
-attempts starts over. The task waits for the next scheduled round. In a
-stopping service's final round, or after ``stop(drain=False)`` or `cancel`,
-the task's future is cancelled instead.
+Requeuing is not a failure: nothing is torn down, and the task's count of
+failed attempts starts over. If no further round will run, because the
+service is stopping, the task's future is cancelled instead.
 """
 
 CANCEL: Final = Directive.CANCEL
-"""Return this from a task to cancel it, for good and without a retry.
+"""Return from a task to cancel it, without a retry.
 
-Use it when the task finds that its work is no longer wanted or possible, and
-repeating it would not help. It is not a failure: nothing is torn down, it
-does not count as completed, and the task's count of failed attempts starts
-over. The task's future is cancelled, as when the service drops it.
+Use it when the task finds that its work is no longer wanted or possible.
+The task's future is cancelled. It is not a failure, so nothing is torn
+down, and it does not count as completed.
 """
 
 
@@ -91,7 +89,7 @@ class State(StrEnum):
     WORKING
         The worker is preparing, or running an attempt at a task.
     BACKOFF
-        The worker is waiting before it retries after a failure.
+        The worker is waiting to retry after a failure.
     STOPPED
         The worker has exited normally.
     FAILED
@@ -114,7 +112,7 @@ class Status:
     Attributes
     ----------
     max_failures : int
-        The service's `Service.max_failures`, to compare against
+        The service's `Service.max_failures`, to compare with
         `consecutive_failures`.
     state : State
         What the worker is doing.
@@ -129,12 +127,11 @@ class Status:
     lifetime_failures : int
         Number of failed attempts since the service was created.
     error : BaseException or None
-        The most recent error. It is cleared by the next task that returns,
-        or by a preparation that succeeds after failing.
+        The most recent error. The next task that returns, or a preparation
+        that succeeds after failing, clears it.
     retry_at : float or None
-        The `time.monotonic` value at which the next attempt is due, if the
-        worker is backing off. If `Service.teardown` is still running then,
-        the attempt starts as soon as it finishes.
+        While the worker is backing off, the `time.monotonic` value at which
+        the next attempt is due.
     failure_behavior : FailureBehavior
         The service's `Service.failure_behavior`.
     """
@@ -182,55 +179,39 @@ class Status:
 
 
 class ServiceCancelledException(BaseException):
-    """Exception raised inside a task to abort it when the service is cancelled.
+    """Raised inside a task to interrupt it after `Service.cancel`.
 
-    `Service.checkpoint` and `Service.sleep` raise it after `Service.cancel`
-    is called.
-
-    Notes
-    -----
-    It derives from `BaseException`, so ``except Exception`` in a task does
-    not swallow it. Code that catches it to clean up must re-raise it.
+    `Service.checkpoint` and `Service.sleep` raise it. It derives from
+    `BaseException`, so ``except Exception`` does not swallow it. Tasks that
+    catch it to clean up must re-raise it.
     """
 
 
 class Unrecoverable(BaseException):
-    """Wrapper that marks an `Exception` as one that must not be retried.
+    """Mark an `Exception` as one that must not be retried.
 
-    Raise it on the worker (in a task, `Service.setup`, `PollingService.poll`
-    or `Service.teardown`) around the error that explains the failure, for
-    example ``raise Unrecoverable(ValueError("bad input"))``.
+    Raise it on the worker, around the error that explains the failure::
 
-    The service unwraps it, so nothing outside the worker ever sees this
-    class: futures, `Status.error` and the log get `error` itself. A task that
-    raises it fails at once, without retries, and `failure_behavior` applies.
-    Raised anywhere else on the worker it fails the service.
+        raise Unrecoverable(ValueError("bad input"))
+
+    The service unwraps it: futures, `Status.error` and the log get `error`
+    itself, with ``from``, context and traceback carried over as if it had
+    been raised there. Raised in a task, it fails the task at once, without
+    retries, and `Service.failure_behavior` applies. Raised in `Service.setup`,
+    `PollingService.poll`, `Service.teardown` or a future's done callback, it
+    fails the service.
+
+    It derives from `BaseException`, so ``except Exception`` does not swallow
+    it. Don't catch it.
 
     Parameters
     ----------
     error : Exception
         The error to report.
 
-    Raises
-    ------
-    TypeError
-        If `error` is not an `Exception`.
-
-    Attributes
-    ----------
-    error : Exception
-        The wrapped error.
-
-    Notes
-    -----
-    It derives from `BaseException`, so ``except Exception`` in a task does
-    not swallow it and the task is not retried. Don't catch it.
-
-    Chaining works as if `error` had been raised there: in
-    ``raise Unrecoverable(error) from cause``, `cause` becomes
-    ``error.__cause__``, and the exception being handled becomes its
-    ``__context__``. The traceback is the one up to the ``raise``. An `error`
-    that already has a traceback or context keeps it.
+    See Also
+    --------
+    CANCEL : Drop a task without an error.
     """
 
     def __init__(self, error: Exception):
@@ -241,7 +222,7 @@ class Unrecoverable(BaseException):
 
 
 class _Mode(IntEnum):
-    """How far a service has been told to stop. It only ever goes up.
+    """How far the service has been told to stop. It only ever rises.
 
     Attributes
     ----------
@@ -252,7 +233,7 @@ class _Mode(IntEnum):
     ABORT
         Finish the current attempt, and cancel the rest.
     CANCEL
-        ABORT but also interrupt the current attempt.
+        As ABORT, and also interrupt the current attempt.
     """
 
     RUN = 0
@@ -291,14 +272,20 @@ def background[S: "Service", **P, R](
     """Make a `Service` method run on the worker thread.
 
     Calling the decorated method queues the call and returns a `Future` at
-    once.
+    once. The future holds the method's return value, or its last exception
+    once retries end. Until then it stays pending, so the caller can give up
+    with ``future.cancel()`` at any time.
+
+    The service cancels the future if it drops the task: when the task returns
+    `CANCEL`, or `REQUEUE` with no further round to come, and on
+    ``stop(drain=False)`` or `Service.cancel`.
 
     Parameters
     ----------
     func : callable
         The method to wrap. Its first argument must be a `Service` instance,
         so it cannot be a `staticmethod` or `classmethod`. It may return
-        `REQUEUE` to be called again later, or `CANCEL` to be cancelled.
+        `REQUEUE` or `CANCEL` in place of a result.
 
     Returns
     -------
@@ -309,26 +296,13 @@ def background[S: "Service", **P, R](
     Raises
     ------
     queue.ShutDown
-        Raised by the returned method when the service is stopping. A task on
-        the worker can still queue more tasks while the service drains.
+        Raised by the returned method when the service is stopping.
     RuntimeError
         Raised by the returned method if the service was never started.
 
     Warnings
     --------
     Waiting on a future from inside a task of the same service deadlocks.
-
-    Notes
-    -----
-    The future holds the method's return value, or its last exception once
-    retries end. It stays pending until then, so the caller can give up with
-    ``future.cancel()`` at any time. A turn that is already running still
-    finishes, and its result is thrown away.
-
-    The future is also cancelled if the service drops the task: on
-    ``stop(drain=False)`` or `Service.cancel`, when the task returns `CANCEL`,
-    or when the task returns `REQUEUE` in the final round of a stopping
-    service.
     """
 
     @functools.wraps(func)
@@ -386,33 +360,14 @@ class Service:
     """Base class for services that run queued tasks on a dedicated thread.
 
     Subclass it, decorate the methods that should run on the worker with
-    `background`, and optionally override `setup`, `teardown` and
-    `on_status`.
-
+    `background`, and override `setup`, `teardown` and `on_status` as needed.
     Use the service in a ``with`` block, or call `start` and later `stop`.
-    A service can be started once, and entered by one ``with`` block.
-    A started service that is never stopped keeps the interpreter from
-    exiting, unless it is a `daemon`.
 
-    The worker runs tasks in rounds, one task at a time. New tasks run as
-    soon as the worker is free, in queue order. A task that returns `CANCEL` is
-    finished with, and its future is cancelled. A task that returns `REQUEUE`
-    waits for the next *scheduled* round, which is due `interval` after the
-    last one started. New tasks don't bring it forward. A scheduled round
-    takes the requeued tasks, then any new ones. If a round overruns, the
-    next starts as soon as it ends, and the schedule slips. With no tasks,
-    the worker sleeps.
-
-    Anything that raises an `Exception` is retried with exponential backoff,
-    after a teardown and a fresh setup, so tasks must be safe to repeat. A
-    failure in `setup` belongs to no single task: after `max_failures` in a
-    row, every task in the round still waiting for its turn gets the exception.
-    A failure in a task counts against that task alone. In both cases
-    `failure_behavior` then decides whether the whole service gives up.
-
-    A task that knows that retrying cannot help raises `Unrecoverable` around
-    its error. It is not retried, and `failure_behavior` applies at once. To
-    cancel a task without an error, return `CANCEL`.
+    Tasks run one at a time, in queue order. Anything that raises an
+    `Exception` is retried with exponential backoff, after a teardown and a
+    fresh setup, so tasks must be safe to repeat. A task can also return
+    `REQUEUE` to run again later, return `CANCEL` to be dropped, or raise
+    `Unrecoverable` to fail without a retry.
 
     Parameters
     ----------
@@ -422,29 +377,48 @@ class Service:
         What the service does when something fails `max_failures` times.
     backoff : float, default 0.5
         Seconds from a failure to the first retry. The wait doubles after
-        each further failure. Time spent in `teardown` counts towards it.
+        each further failure.
     max_backoff : float, default 30.0
         Upper limit on the wait, in seconds.
     interval : float, default 0.5
         Seconds from the start of one scheduled round to the next.
     daemon : bool, default False
-        Whether the worker and status threads are daemon threads. The
-        interpreter then exits without waiting for them, so a service that was
-        not stopped is cut off: running and queued tasks are lost, and
-        `teardown` does not run. Use ``with`` or `stop` for a clean exit.
+        Whether the worker and status threads are daemon threads. A service
+        that was not stopped keeps the interpreter alive unless this is true,
+        and then it is cut off at exit: running and queued tasks are lost, and
+        `teardown` does not run.
+
+    Attributes
+    ----------
+    status : Status
+        The latest status.
 
     Raises
     ------
     ValueError
-        If `max_failures` is less than 1, `failure_behavior` is not a
-        `FailureBehavior` value, `backoff` is negative or not finite, or
-        `max_backoff` or `interval` is outside 0 to `threading.TIMEOUT_MAX`.
+        If `max_failures` is less than 1, `backoff` is negative or not
+        finite, or `max_backoff` or `interval` is outside 0 to
+        `threading.TIMEOUT_MAX`.
 
     See Also
     --------
     background : Make a method run on the worker.
     PollingService : Fetch shared state before each round.
     Status : What `status` reports.
+
+    Notes
+    -----
+    The worker runs tasks in rounds. New tasks run as soon as the worker is
+    free. A requeued task waits for the next *scheduled* round, which is due
+    `interval` after the last one started, and new tasks don't bring it
+    forward. A scheduled round takes the requeued tasks, then any new ones. If
+    a round overruns, the next starts as soon as it ends, and the schedule
+    slips.
+
+    A failure in `setup` belongs to no single task: after `max_failures` in a
+    row, every task in the round still waiting for its turn gets the
+    exception. A failure in a task counts against that task alone. In both
+    cases `failure_behavior` then decides whether the whole service gives up.
 
     Examples
     --------
@@ -581,16 +555,15 @@ class Service:
         ----------
         status : Status
             The status at the time of the change. By the time this runs,
-            `self.status` may be newer.
+            `Service.status` may be newer.
 
         Notes
         -----
-        Calls happen one at a time, in the order of the changes, on a thread
-        of their own, so a slow callback delays later calls but not the
-        worker. All exceptions, even BaseException, are logged and otherwise
-        ignored.
+        Calls happen one at a time, in the order of the changes, on a thread of
+        their own, so a slow callback delays later calls but not the worker. Any
+        exception, even a `BaseException`, is logged and otherwise ignored.
 
-        Do not call `join` from here, check ``status.is_finished`` instead.
+        Do not call `join` from here. Check ``status.is_finished`` instead.
         """
 
     # ---- public API ----
@@ -677,15 +650,14 @@ class Service:
         Raises
         ------
         RuntimeError
-            If called from `on_status`, which would deadlock, or if the
-            service was never started.
+            If the service was never started, or if called from `on_status`, which
+            would deadlock.
         Unrecoverable
-            If called from the worker thread, which would deadlock. It wraps a
-            `RuntimeError`, which is what the affected futures receive. See
-            `Unrecoverable`.
+            If called on the worker thread, which would deadlock. It wraps a
+            `RuntimeError`.
 
-        Notes
-        -----
+        Warnings
+        --------
         `on_status` must not wait on a thread that is blocked here.
         """
         if current_thread() is self._notifier:
@@ -778,9 +750,7 @@ class Service:
         Raises
         ------
         ServiceCancelledException
-            If `cancel` is called before or during the wait. Code that
-            catches it to clean up must re-raise it with a bare ``raise``,
-            or the task keeps running.
+            If `cancel` is called before or during the wait.
         RuntimeError
             If called from outside the worker thread, or from `teardown`.
         """
@@ -1138,26 +1108,27 @@ class Service:
 class PollingService(Service):
     """A `Service` that runs `poll` before the tasks of each round.
 
-    Use it when many tasks can share one expensive read, such as listing
-    every job on a server. Override `poll` to store that state on ``self``,
-    and have each task return `REQUEUE` until the state says it is done.
+    Use it when many tasks can share one expensive read, such as listing every
+    job on a server. Override `poll` to store that state on ``self``, and have
+    each task return `REQUEUE` until the state says it is done.
 
-    Every round polls before its tasks run, and rounds are due `interval`
-    after the last one started. New and requeued tasks alike wait for the next
-    round, so a task never sees state polled before it was queued, and polls
-    are never closer together than `interval`, apart from retries and the
-    final round after `stop`. With no tasks, there is no polling, and a task
-    that arrives after the deadline starts a round at once.
+    Every round polls before its tasks run. New and requeued tasks alike wait
+    for the next scheduled round, which is due `interval` after the last one
+    started, so a task never sees state polled before it was queued. With no
+    tasks, there is no polling. A failure in `poll` is handled like one in
+    `setup`, and a task failure tears down, so `poll` runs again before the
+    retry.
 
-    A failure in `poll` is handled like a failure in `setup`. A task failure
-    also tears down, so `poll` runs again before the retry.
+    It takes the parameters of `Service`, with a longer default `interval`.
 
     Parameters
     ----------
     interval : float, default 5.0
         Seconds from the start of one scheduled round to the next.
-    max_failures, failure_behavior, backoff, max_backoff, daemon
-        See `Service`.
+
+    See Also
+    --------
+    Service : Run tasks without a shared poll.
 
     Examples
     --------
