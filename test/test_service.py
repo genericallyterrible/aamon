@@ -16,6 +16,17 @@ The suite is organised in sections:
 
 Every wait has a timeout, so a deadlock fails a test instead of hanging the
 run. With pytest-timeout installed, each test also has a hard limit.
+
+Timing must not make a test flaky on a slow or noisy machine, where any thread
+can be paused for a few hundred milliseconds. So:
+
+* A delay is only ever checked from below (``>= asked - SLACK``): a pause makes
+  a wait longer, never shorter.
+* An upper bound is checked with `fast_enough`, which retries: a bug that adds
+  a delay is slow every time, but a pause is not.
+* Where possible, what the service did is checked instead of how long it took
+  (statuses, arguments passed to `join`, a fixed clock from `fixed_clock`).
+* Tests wait for an event, not for a sleep, before the next step.
 """
 
 from __future__ import annotations
@@ -38,6 +49,7 @@ import textwrap
 import threading
 import time
 import traceback
+import types
 import weakref
 from collections.abc import Callable
 from concurrent.futures import CancelledError, Future
@@ -85,6 +97,36 @@ def wait_until(
         if time.monotonic() > deadline:
             pytest.fail(f"timed out waiting for {message}")
         time.sleep(0.001)
+
+
+SLACK = 0.02
+"""Seconds of tolerance when a wait is checked to be at least as long as asked.
+Clocks and timers can be a little coarse, and one can run slightly early."""
+
+
+def fixed_clock(monkeypatch: pytest.MonkeyPatch, now: float = 1000.0) -> float:
+    """Freeze the clock that `service` reads, so times can be compared exactly."""
+    monkeypatch.setattr(
+        service_module, "time", types.SimpleNamespace(monotonic=lambda: now)
+    )
+    return now
+
+
+def fast_enough(measure: Callable[[], float], limit: float, attempts: int = 3) -> float:
+    """Return the first measured delay under `limit`, trying up to `attempts` times.
+
+    Use it for an upper bound on a delay. A pause on a busy machine only ever
+    makes a delay longer, so one fast measurement shows that the code is not
+    slow. A bug that adds a delay makes every measurement slow, and still
+    fails. Put checks that must hold every time (lower bounds) in `measure`.
+    """
+    seen: list[float] = []
+    for _ in range(attempts):
+        delay = measure()
+        if delay < limit:
+            return delay
+        seen.append(delay)
+    pytest.fail(f"never under {limit}s in {attempts} attempts: {seen}")
 
 
 class Gate:
@@ -378,7 +420,8 @@ def test_status_is_finished_and_accepting(state, stopping):
     assert status.accepting is (not stopping and not finished)
 
 
-def test_status_str():
+def test_status_str(monkeypatch):
+    now = fixed_clock(monkeypatch)
     assert str(Status(1)) == "pending, 0 done"
     assert (
         str(Status(1, State.IDLE, stopping=True, completed=3))
@@ -390,7 +433,7 @@ def test_status_str():
         State.BACKOFF,
         consecutive_failures=1,
         error=ValueError("x"),
-        retry_at=time.monotonic() + 100.4,
+        retry_at=now + 100.4,
     )
     assert str(backing_off) == (
         "backoff, 0 done, retry 1/3 in 100s (strict), ValueError('x')"
@@ -403,12 +446,11 @@ def test_status_str():
     )
 
 
-def test_status_retry_in():
+def test_status_retry_in(monkeypatch):
+    now = fixed_clock(monkeypatch)
     assert Status(1).retry_in is None
-    assert Status(1, retry_at=time.monotonic() - 10).retry_in == 0.0
-    retry_in = Status(1, retry_at=time.monotonic() + 10).retry_in
-    assert retry_in is not None
-    assert 9 < retry_in <= 10
+    assert Status(1, retry_at=now - 10).retry_in == 0.0
+    assert Status(1, retry_at=now + 10).retry_in == 10
 
 
 @pytest.mark.parametrize("exc_type", [ServiceCancelledException, Unrecoverable])
@@ -1001,15 +1043,15 @@ def test_max_failures_one_never_backs_off(make: MakeType):
         (3, 10, [3, 6, 10, 10]),
     ],
 )
-def test_backoff_delays(backoff: float, max_backoff: float, expected: list[float]):
+def test_backoff_delays(
+    monkeypatch, backoff: float, max_backoff: float, expected: list[float]
+):
+    now = fixed_clock(monkeypatch)
     svc = Recorder(backoff=backoff, max_backoff=max_backoff, max_failures=100)
     svc.cancel()  # never started; aborting makes each backoff wait return at once
     for failures, delay in enumerate(expected, start=1):
-        before = time.monotonic()
         svc._handle_failure(ValueError(), failures)
-        retry_at = svc.status.retry_at
-        assert retry_at is not None
-        assert retry_at - before == pytest.approx(delay, abs=0.05)
+        assert svc.status.retry_at == pytest.approx(now + delay)
 
 
 def test_retries_wait_for_backoff(make: MakeType):
@@ -1017,8 +1059,8 @@ def test_retries_wait_for_backoff(make: MakeType):
     flaky = Flaky(2)
     svc.call(flaky).result(TIMEOUT)
     gaps = [b - a for a, b in itertools.pairwise(flaky.call_times)]
-    assert gaps[0] >= 0.045
-    assert gaps[1] >= 0.095  # doubled
+    assert gaps[0] >= 0.05 - SLACK
+    assert gaps[1] >= 0.1 - SLACK  # doubled
 
 
 def test_retry_at_while_backing_off(make: MakeType):
@@ -1205,17 +1247,27 @@ def test_forgiving_new_task_resets_the_count_but_keeps_the_error(make: MakeType)
 def test_forgiving_does_not_wait_after_the_last_attempt(
     make: MakeType, max_failures: int
 ):
-    svc = make(
-        backoff=0.5,
-        max_failures=max_failures,
-        failure_behavior=FailureBehavior.FORGIVING,
-    )
-    flaky = Flaky(10)
-    failing = svc.call(flaky)
-    following = svc.call(time.monotonic)
-    assert failing.exception(TIMEOUT) is flaky.errors[-1]
-    # A wait after the last attempt would be at least 0.5s.
-    assert following.result(TIMEOUT) - flaky.call_times[-1] < 0.4
+    backoff = 0.5
+
+    def measure() -> float:
+        svc = make(
+            backoff=backoff,
+            max_failures=max_failures,
+            failure_behavior=FailureBehavior.FORGIVING,
+        )
+        flaky = Flaky(10)
+        failing = svc.call(flaky)
+        following = svc.call(time.monotonic)
+        assert failing.exception(TIMEOUT) is flaky.errors[-1]
+        started = following.result(TIMEOUT)
+        finish(svc)
+        # Every attempt but the last is followed by a wait, and nothing else is.
+        waits = [s for s in svc.statuses if s.state is State.BACKOFF]
+        assert len(waits) == max_failures - 1
+        return started - flaky.call_times[-1]
+
+    # A wait after the last attempt would be at least the backoff.
+    fast_enough(measure, limit=backoff / 2)
 
 
 def test_forgiving_survives_setup_failing_every_time(make: MakeType):
@@ -1526,7 +1578,7 @@ def test_join_timeout_returns_false_while_task_runs(make: MakeType):
     svc.stop()
     start = time.monotonic()
     assert svc.join(0.05) is False
-    assert time.monotonic() - start < 1
+    assert time.monotonic() - start < TIMEOUT / 2  # not until the task is done
     gate.release.set()
     assert svc.join(TIMEOUT) is True
 
@@ -1536,18 +1588,37 @@ def test_join_before_stop_times_out(make: MakeType):
     assert svc.join(0.05) is False
 
 
-def test_join_timeout_is_shared_between_both_threads(make: MakeType):
+def test_join_timeout_is_shared_between_both_threads(
+    make: MakeType, monkeypatch: pytest.MonkeyPatch
+):
+    """The notifier gets what the worker left of the timeout, not all of it."""
     release = threading.Event()
     svc = make(status_hook=lambda s: release.wait(TIMEOUT) if s.is_finished else None)
     gate = Gate()
     svc.hold(gate)
     gate.wait_started()
     svc.stop()
-    threading.Timer(0.1, gate.release.set).start()
-    start = time.monotonic()
-    assert svc.join(0.3) is False
-    assert time.monotonic() - start < 0.6  # not 0.3 for each thread plus more
+    real_worker_join, real_notifier_join = svc._worker.join, svc._notifier.join
+    notifier_timeouts: list[float | None] = []
+
+    def worker_join(timeout=None):
+        # Only now has the clock for join() started, so the worker is waited
+        # for at least 0.1s, however slow the machine is.
+        threading.Timer(0.1, gate.release.set).start()
+        return real_worker_join(timeout)
+
+    def notifier_join(timeout=None):
+        notifier_timeouts.append(timeout)
+        return real_notifier_join(timeout)
+
+    monkeypatch.setattr(svc._worker, "join", worker_join)
+    monkeypatch.setattr(svc._notifier, "join", notifier_join)
+    assert svc.join(0.3) is False  # the notifier is held by status_hook
+    [left] = notifier_timeouts
+    assert left is not None
+    assert left < 0.3 - 0.05  # not another whole 0.3
     release.set()
+    monkeypatch.undo()
     assert svc.join(TIMEOUT)
 
 
@@ -1570,7 +1641,7 @@ def test_cancel_interrupts_sleep_promptly(make: MakeType):
     svc.cancel()
     with pytest.raises(CancelledError):
         future.result(TIMEOUT)
-    assert time.monotonic() - start < 1
+    assert time.monotonic() - start < TIMEOUT / 2  # not the 60s
     assert svc.join(TIMEOUT)
 
 
@@ -1590,7 +1661,7 @@ def test_sleep_returns_normally_without_cancel(make: MakeType):
     svc = make()
     start = time.monotonic()
     svc.call(svc.sleep, 0.05).result(TIMEOUT)
-    assert time.monotonic() - start >= 0.045
+    assert time.monotonic() - start >= 0.05 - SLACK
 
 
 def test_task_that_swallows_cancellation_completes(make: MakeType):
@@ -2767,30 +2838,50 @@ def test_unrecoverable_in_final_teardown_fails_the_service(
 # ---------------------------------------------------------------------------
 
 
-def run_three_turns(svc: Recorder, duration: float) -> list[float]:
-    """Run a task that takes `duration` three times, and return its start times."""
+def run_turns(svc: Recorder, duration: float, turns: int = 3) -> list[float]:
+    """Run a task that takes `duration` `turns` times, and return its start times."""
     starts = []
 
     def task():
         starts.append(time.monotonic())
         time.sleep(duration)
-        return REQUEUE if len(starts) < 3 else "done"
+        return REQUEUE if len(starts) < turns else "done"
 
     assert svc.call(task).result(TIMEOUT) == "done"
     return starts
 
 
+def span_of_gaps(starts: list[float], at_least: float) -> float:
+    """Return the time from the first start to the last, after checking that no
+    gap between starts is shorter than `at_least`."""
+    gaps = [b - a for a, b in itertools.pairwise(starts)]
+    assert min(gaps) >= at_least - SLACK
+    return starts[-1] - starts[0]
+
+
 def test_interval_is_measured_from_round_start(make: MakeType):
     """The time the tasks take is not added to the schedule."""
-    starts = run_three_turns(make(interval=0.3), duration=0.15)
-    for a, b in itertools.pairwise(starts):
-        assert 0.29 <= b - a < 0.4
+    interval, duration, turns = 0.4, 0.3, 3
+
+    def measure() -> float:
+        starts = run_turns(make(interval=interval), duration, turns)
+        return span_of_gaps(starts, at_least=interval)
+
+    # Measured from the end of each round, a gap would be interval + duration.
+    gaps = turns - 1
+    fast_enough(measure, limit=gaps * (interval + duration / 2))
 
 
 def test_overrunning_round_is_followed_at_once(make: MakeType):
-    starts = run_three_turns(make(interval=0.05), duration=0.2)
-    for a, b in itertools.pairwise(starts):
-        assert 0.19 <= b - a < 0.3
+    interval, duration, turns = 0.3, 0.5, 3
+
+    def measure() -> float:
+        starts = run_turns(make(interval=interval), duration, turns)
+        return span_of_gaps(starts, at_least=duration)
+
+    # Waiting out another interval after the round, a gap would be longer by it.
+    gaps = turns - 1
+    fast_enough(measure, limit=gaps * (duration + interval / 2))
 
 
 def test_zero_interval_does_not_starve_new_tasks(make: MakeType):
@@ -2853,16 +2944,19 @@ def test_new_task_waits_for_a_fresh_poll(make: MakeType):
     queued_at = time.monotonic()
     seen = svc.call(lambda: polled[-1]).result(TIMEOUT)
     assert seen >= queued_at
-    assert polled[1] - polled[0] >= 0.29
+    assert polled[1] - polled[0] >= 0.3 - SLACK
 
 
 def test_task_after_the_deadline_is_polled_for_at_once(make: MakeType):
-    svc = make(Poller, interval=0.5)
+    interval = 0.05
+    svc = make(Poller, interval=interval)
     svc.echo(1).result(TIMEOUT)
-    time.sleep(0.6)
-    start = time.monotonic()
+    time.sleep(2 * interval)  # the next round is now overdue
     svc.echo(2).result(TIMEOUT)
-    assert time.monotonic() - start < 0.3
+    finish(svc)
+    # Waiting for a round that is already due would show as WAITING.
+    assert State.WAITING not in [s.state for s in svc.statuses]
+    assert svc.events == ["setup", "poll", "poll", "teardown"]
 
 
 def test_task_requeues_until_the_polled_state_is_done(make: MakeType):
@@ -3423,6 +3517,14 @@ def say(*args):
     sys.stdout.flush()
 
 class Svc(service.Service):
+    said_stopping = False
+
+    def on_status(self, status):
+        # Lets a test know that stop() or cancel() has been called.
+        if status.stopping and not self.said_stopping:
+            self.said_stopping = True
+            say("stopping")
+
     def teardown(self):
         say("teardown")
 
@@ -3488,12 +3590,66 @@ class Child:
             if line == wanted:
                 return
 
-    def interrupt(self, times=1, gap=0.3):
-        """Send Ctrl+C (SIGINT), `times` times."""
-        for i in range(times):
-            if i:
-                time.sleep(gap)
+    def seen(self, wanted: str):
+        """Whether an output line equal to `wanted` has arrived, without waiting."""
+        while True:
+            try:
+                line = self._lines.get_nowait()
+            except queue.Empty:
+                break
+            if line is None:  # leave the end of the output for expect()
+                self._lines.put(None)
+                break
+            self.lines.append(line)
+        return wanted in self.lines
+
+    @property
+    def exited(self):
+        return self.proc.poll() is not None
+
+    def interrupt_until(
+        self,
+        predicate: Callable[[], bool],
+        what: str,
+        *,
+        every: float = 1.0,
+        timeout: float = TIMEOUT,
+    ):
+        """Send Ctrl+C, and send it again every `every` seconds until
+        `predicate()`.
+
+        One is not always enough. Python runs its signal handler in the main
+        thread, and a SIGINT that the OS hands to another thread does not wake
+        a main thread that is blocked on a lock. Nothing happens, until the user
+        presses Ctrl+C again. Waiting for the effect before the next step also
+        keeps signals apart: those that arrive before Python has handled the
+        first are merged into one.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
             self.proc.send_signal(signal.SIGINT)
+            resend_at = min(time.monotonic() + every, deadline)
+            while time.monotonic() < resend_at:
+                if predicate():
+                    return
+                time.sleep(0.005)
+            if predicate():
+                return
+            if time.monotonic() >= deadline:
+                self.kill()
+                pytest.fail(f"no {what} after Ctrl+C: {self.lines} {self.stderr}")
+
+    def interrupted_twice(self) -> bool:
+        """Whether the traceback of a Ctrl+C in a Ctrl+C handler is complete.
+
+        It ends the chain of two tracebacks, each ending in KeyboardInterrupt;
+        a Ctrl+C before it is finished interrupts the printing instead.
+        """
+        return self.exited or self.stderr.count("KeyboardInterrupt") >= 2
+
+    def interrupted(self):
+        """Whether the traceback of a Ctrl+C has been printed."""
+        return self.exited or "KeyboardInterrupt" in self.stderr
 
     def alive_after(self, seconds):
         try:
@@ -3567,8 +3723,8 @@ def test_ctrl_c_while_waiting_cancels_the_task_and_exits(child):
     )
     c.expect("start 0")
     c.expect("ready")
-    c.interrupt()
-    assert c.finish(TIMEOUT) < 2
+    c.interrupt_until(lambda: c.seen("stopping"), "cancel")
+    c.finish(TIMEOUT)  # not after the 30s task
     assert c.proc.returncode == KILLED_BY_SIGINT
     assert "done 0" not in c.output
     assert "teardown" in c.output
@@ -3583,15 +3739,15 @@ def test_ctrl_c_while_draining_cancels_the_rest(child):
         """
         with Svc() as svc:
             for i in range(20):
-                svc.coop(i, 0.3)
+                svc.coop(i, 1)
             say("ready")
         """
     )
     c.expect("ready")
     c.expect("start 0")
-    time.sleep(0.1)  # into __exit__'s join()
-    c.interrupt()
-    assert c.finish(TIMEOUT) < 2
+    c.expect("stopping")  # __exit__ has called stop(), and is waiting in join()
+    c.interrupt_until(lambda: c.exited, "exit")
+    c.finish(TIMEOUT)  # not after 20 tasks of a second each
     assert c.proc.returncode == KILLED_BY_SIGINT
     assert sum(line.startswith("done") for line in c.output) <= 2
     assert "teardown" in c.output
@@ -3612,10 +3768,10 @@ def test_ctrl_c_waits_for_a_task_that_cannot_be_interrupted(child):
     )
     c.expect("start 0")
     c.expect("ready")
-    c.interrupt()
-    assert 1 < c.finish(TIMEOUT) < 4
+    c.interrupt_until(lambda: c.seen("stopping"), "cancel")
+    c.finish(TIMEOUT)
     assert c.proc.returncode == KILLED_BY_SIGINT
-    assert "done 0" in c.output
+    assert "done 0" in c.output  # it waited for the task
     assert "start 1" not in c.output
     assert "teardown" in c.output
 
@@ -3634,8 +3790,10 @@ def test_second_ctrl_c_still_waits_for_the_stuck_task(child):
     )
     c.expect("start 0")
     c.expect("ready")
-    c.interrupt(times=2)
-    assert 1 < c.finish(TIMEOUT) < 5
+    c.interrupt_until(lambda: c.seen("stopping"), "cancel")  # now in join()
+    c.interrupt_until(c.interrupted_twice, "second KeyboardInterrupt")
+    c.finish(TIMEOUT)
+    assert "done 0" in c.output  # it waited for the task
     assert "teardown" in c.output
 
 
@@ -3653,8 +3811,11 @@ def test_third_ctrl_c_abandons_the_stuck_task(child):
     )
     c.expect("start 0")
     c.expect("ready")
-    c.interrupt(times=3)
-    assert c.finish(TIMEOUT) < 2
+    c.interrupt_until(lambda: c.seen("stopping"), "cancel")  # now in join()
+    # The main thread is then done, and the interpreter waits for the worker.
+    c.interrupt_until(c.interrupted_twice, "second KeyboardInterrupt")
+    c.interrupt_until(lambda: c.exited, "exit")
+    c.finish(TIMEOUT)  # not after the 30s task
     assert "teardown" not in c.output
 
 
@@ -3674,10 +3835,10 @@ def test_ctrl_c_without_with_block_hangs_until_second_ctrl_c(child):
     )
     c.expect("start 0")
     c.expect("ready")
-    c.interrupt()
-    assert c.alive_after(1)
-    c.interrupt()
-    assert c.finish(TIMEOUT) < 2
+    c.interrupt_until(c.interrupted, "KeyboardInterrupt")  # the main thread is done
+    assert c.alive_after(1)  # the interpreter waits for the worker at exit
+    c.interrupt_until(lambda: c.exited, "exit")
+    c.finish(TIMEOUT)  # not after the 30s task
     assert "teardown" not in c.output
 
 
@@ -3704,27 +3865,52 @@ def test_idle_status_never_has_retry_at(make: MakeType):
 def test_retry_starts_at_retry_at_despite_teardown(make: MakeType):
     """Regression (bug 2): teardown's time counts towards the backoff, so the
     retry starts at retry_at, not teardown's duration later."""
-    slow = iter([0.2])
-    svc = make(
-        backoff=0.4, max_failures=3, teardown_hook=lambda: time.sleep(next(slow, 0))
-    )
-    flaky = Flaky(1)
-    assert svc.call(flaky).result(TIMEOUT) == "ok"
-    retry_at = next(s.retry_at for s in svc.statuses if s.state is State.BACKOFF)
-    failed_at = flaky.call_times[0]
-    assert 0.39 <= retry_at - failed_at <= 0.45  # the full backoff, from the failure
-    assert abs(flaky.call_times[1] - retry_at) < 0.05
+    backoff, teardown = 0.8, 0.4
+
+    def measure() -> float:
+        slow = iter([teardown])
+        svc = make(
+            backoff=backoff,
+            max_failures=3,
+            teardown_hook=lambda: time.sleep(next(slow, 0)),
+        )
+        flaky = Flaky(1)
+        assert svc.call(flaky).result(TIMEOUT) == "ok"
+        wait_until(
+            lambda: any(s.state is State.BACKOFF for s in svc.statuses),
+            message="the backoff status",
+        )
+        retry_at = next(s.retry_at for s in svc.statuses if s.state is State.BACKOFF)
+        assert retry_at is not None
+        # retry_at is set after the failure, so it is the full backoff from it.
+        assert retry_at - flaky.call_times[0] >= backoff - SLACK
+        assert flaky.call_times[1] >= retry_at - SLACK  # never early
+        return flaky.call_times[1] - retry_at
+
+    # Teardown's time added on top of retry_at would be a delay of `teardown`.
+    fast_enough(measure, limit=teardown / 2)
 
 
 def test_teardown_longer_than_backoff_retries_as_soon_as_it_ends(make: MakeType):
-    slow = iter([0.3])
-    svc = make(
-        backoff=0.05, max_failures=3, teardown_hook=lambda: time.sleep(next(slow, 0))
-    )
-    flaky = Flaky(1)
-    assert svc.call(flaky).result(TIMEOUT) == "ok"
-    gap = flaky.call_times[1] - flaky.call_times[0]
-    assert 0.29 <= gap < 0.35  # teardown's 0.3s, with no backoff added on top
+    backoff, teardown = 0.4, 0.6
+
+    def measure() -> float:
+        slow = iter([teardown])
+        ended: list[float] = []
+
+        def teardown_hook():
+            time.sleep(next(slow, 0))
+            ended.append(time.monotonic())
+
+        svc = make(backoff=backoff, max_failures=3, teardown_hook=teardown_hook)
+        flaky = Flaky(1)
+        assert svc.call(flaky).result(TIMEOUT) == "ok"
+        assert flaky.call_times[1] - flaky.call_times[0] >= teardown - SLACK
+        assert flaky.call_times[1] >= ended[0]  # not before teardown is done
+        return flaky.call_times[1] - ended[0]
+
+    # With the backoff added on top of teardown, the delay would be `backoff`.
+    fast_enough(measure, limit=backoff / 2)
 
 
 def test_base_exception_in_final_teardown_is_reported(
@@ -3826,7 +4012,7 @@ def test_thread_start_failure_leaks_no_threads(monkeypatch, failing):
     leaked = [t for t in created if t.is_alive()]
     try:
         for t in leaked:
-            t.join(0.2)
+            t.join(TIMEOUT)
         assert not any(t.is_alive() for t in leaked)
     finally:
         for t in leaked:  # clean up, so the leak check doesn't fail too
