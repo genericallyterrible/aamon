@@ -1,6 +1,7 @@
 """Tests for ``async def`` tasks, setup, teardown and poll."""
 
 import asyncio
+import functools
 import threading
 import time
 
@@ -290,3 +291,156 @@ def test_leftover_subtasks_are_cancelled_on_stop():
     with S() as svc:
         svc.spawn().result(TIMEOUT)  # pyright: ignore[reportUnusedCoroutine]
     assert seen == ["cancelled"]
+
+
+def test_cancel_before_the_event_loop_exists_is_not_lost():
+    class S(Service):
+        @background
+        async def forever(self):
+            await asyncio.sleep(60)
+
+        checks = 0
+
+        def checkpoint(self):
+            super().checkpoint()
+            self.checks += 1
+            if self.checks == 2:  # the check just before the task is created
+                self.cancel()
+
+    svc = S()
+    svc.start()
+    future = svc.forever()
+    assert svc.join(TIMEOUT)
+    assert future.cancelled()
+
+
+@pytest.mark.parametrize("again", ["cancel", "stop"])
+def test_stopping_again_does_not_interrupt_async_cleanup(again):
+    cleaned = []
+    started = threading.Event()
+
+    class S(Service):
+        @background
+        async def hold(self):
+            try:
+                started.set()
+                await asyncio.sleep(60)
+            finally:
+                await asyncio.sleep(0.1)
+                cleaned.append(True)
+
+    svc = S()
+    svc.start()
+    svc.hold()
+    assert started.wait(TIMEOUT)
+    svc.cancel()
+    time.sleep(0.02)
+    getattr(svc, again)()
+    assert svc.join(TIMEOUT)
+    assert cleaned == [True]
+
+
+def test_wrong_arguments_fail_only_that_task():
+    class S(Service):
+        @background
+        async def echo(self, value):
+            return value
+
+    options = {"backoff": 0, "failure_behavior": FailureBehavior.FORGIVING}
+    with S(**options) as svc:
+        bad = svc.echo(1, 2) # pyright: ignore[reportCallIssue]
+        good = svc.echo(3)
+        assert isinstance(bad.exception(TIMEOUT), TypeError)
+        assert good.result(TIMEOUT) == 3
+
+
+@pytest.mark.parametrize("trigger", ["unrecoverable", "cancel"])
+def test_control_exceptions_from_a_task_group(trigger):
+    class S(Service):
+        async def child(self):
+            if trigger == "unrecoverable":
+                raise Unrecoverable(KeyError("no"))
+            self.cancel()
+            self.checkpoint()
+
+        @background
+        async def group(self):
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(self.child())
+
+    svc = S(failure_behavior=FailureBehavior.FORGIVING)
+    svc.start()
+    future = svc.group()
+    if trigger == "unrecoverable":
+        assert isinstance(future.exception(TIMEOUT), KeyError)
+    finish(svc)
+    assert future.done()
+    assert future.cancelled() is (trigger == "cancel")
+    assert svc.status.state is State.STOPPED
+
+
+@pytest.mark.parametrize("yields", [0, 1, 2, 5])
+def test_nothing_starts_after_a_failure_until_teardown(yields):
+    class S(EventedService):
+        @background
+        async def fail_after_yielding(self):
+            for _ in range(yields):
+                await asyncio.sleep(0)
+            self.events.append("raise")
+            raise ValueError
+
+    with S(max_failures=1, failure_behavior=FailureBehavior.FORGIVING) as svc:
+        svc.wait(0.05, "holds the round open")
+        svc.fail_after_yielding()
+        later = [svc.plain(n) for n in range(10)]
+        for future in later:
+            future.result(TIMEOUT)
+    events = svc.events
+    between = events[events.index("raise") : events.index("teardown")]
+    assert not [e for e in between if e.startswith("plain")]
+
+
+def test_abort_during_recovery_cancels_queued_tasks_at_once():
+    release = threading.Event()
+
+    class S(EventedService):
+        @background
+        async def until_released(self):
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+
+    svc = S()
+    svc.start()
+    running = svc.until_released()
+    svc.flaky(0.01, [])
+    time.sleep(0.05)
+    queued = svc.plain(1)
+    svc.stop(drain=False)
+    try:
+        wait_for = time.monotonic() + TIMEOUT
+        while not queued.cancelled():
+            assert time.monotonic() < wait_for, "queued task still pending"
+            time.sleep(0.01)
+    finally:
+        release.set()
+    assert svc.join(TIMEOUT)
+    assert running.result(0) is None
+
+
+def test_decorated_async_task_is_awaited():
+    def logged(func):
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            return func(*args, **kwargs)
+
+        return wrapper
+
+    class S(Service):
+        @background
+        @logged
+        async def one(self):
+            await asyncio.sleep(0)
+            return 1
+
+    with S() as svc:
+        assert svc.one().result(TIMEOUT) == 1

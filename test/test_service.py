@@ -3187,7 +3187,7 @@ def test_arguments_are_bound_by_reference(make: MakeType):
 
 def test_background_requires_a_service():
     class NotAService:
-        @background  # pyright: ignore[reportArgumentType]
+        @background  # pyright: ignore[reportCallIssue, reportArgumentType]
         def method(self):
             return 1
 

@@ -1,7 +1,7 @@
 [project]
 name = "aamon"
 version = "0.2.0a1"
-description = "A scaffold for building classes with background workers and observable statuses."
+description = "Background worker classes with retries, asyncio support, and observable status."
 readme = "README.md"
 authors = [
     { name = "John Merkel", email = "dev.genericallyterrible@gmail.com" },
