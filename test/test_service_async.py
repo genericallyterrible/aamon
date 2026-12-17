@@ -348,7 +348,7 @@ def test_wrong_arguments_fail_only_that_task():
 
     options = {"backoff": 0, "failure_behavior": FailureBehavior.FORGIVING}
     with S(**options) as svc:
-        bad = svc.echo(1, 2) # pyright: ignore[reportCallIssue]
+        bad = svc.echo(1, 2)  # pyright: ignore[reportCallIssue]
         good = svc.echo(3)
         assert isinstance(bad.exception(TIMEOUT), TypeError)
         assert good.result(TIMEOUT) == 3
@@ -444,3 +444,132 @@ def test_decorated_async_task_is_awaited():
 
     with S() as svc:
         assert svc.one().result(TIMEOUT) == 1
+
+
+def test_future_can_be_awaited_directly():
+    class S(Service):
+        @background
+        def child(self):
+            return 1
+
+        @background
+        async def parent(self):
+            return await self.child() + 1
+
+    with S() as svc:
+        assert svc.parent().result(TIMEOUT) == 2
+
+
+def test_def_tasks_never_overlap_and_keep_queue_order():
+    seen = []
+
+    class S(Service):
+        @background
+        def work(self, n):
+            seen.append(("start", n))
+            time.sleep(0.001)
+            seen.append(("end", n))
+
+    with S() as svc:
+        for n in range(20):
+            svc.work(n)
+    assert seen == [(edge, n) for n in range(20) for edge in ("start", "end")]
+
+
+def test_each_requeued_task_waits_its_own_interval():
+    starts = {"a": [], "b": []}
+
+    class S(Service):
+        @background
+        def twice(self, name):
+            starts[name].append(time.monotonic())
+            return REQUEUE if len(starts[name]) == 1 else None
+
+    with S(interval=0.3) as svc:
+        a = svc.twice("a")
+        time.sleep(0.15)
+        b = svc.twice("b")
+        a.result(TIMEOUT)
+        b.result(TIMEOUT)
+    for first, second in starts.values():
+        assert second - first >= 0.28
+
+
+def test_polling_tasks_queued_together_share_one_poll():
+    class S(PollingService):
+        polls = 0
+
+        def poll(self):
+            self.polls += 1
+
+        @background
+        def seen(self):
+            return self.polls
+
+    with S(interval=0.1) as svc:
+        svc.seen().result(TIMEOUT)
+        futures = [svc.seen() for _ in range(5)]
+        assert [f.result(TIMEOUT) for f in futures] == [2] * 5
+
+
+def test_teardown_crash_during_retry_reaches_the_waiting_task(monkeypatch):
+    monkeypatch.setattr(threading, "excepthook", lambda args: None)
+
+    class Boom(BaseException):
+        pass
+
+    class S(Service):
+        def teardown(self):
+            raise Boom
+
+        @background
+        def fail(self):
+            raise ValueError
+
+    svc = S(backoff=0)
+    svc.start()
+    future = svc.fail()
+    assert isinstance(future.exception(TIMEOUT), Boom)
+    assert svc.join(TIMEOUT)
+
+
+def test_failed_child_does_not_hang_an_awaiting_parent():
+    class S(Service):
+        @background
+        def child(self):
+            raise Unrecoverable(ValueError("x"))
+
+        @background
+        async def parent(self):
+            try:
+                return await self.child()
+            except ValueError:
+                return "handled"
+
+    svc = S(failure_behavior=FailureBehavior.FORGIVING)
+    svc.start()
+    assert svc.parent().result(TIMEOUT) == "handled"
+    finish(svc)
+
+
+def test_old_setup_failures_do_not_count_against_new_tasks():
+    class S(Service):
+        calls = 0
+
+        def setup(self):
+            self.calls += 1
+            if self.calls in (1, 2, 4):
+                raise OSError("blip")
+
+        @background
+        def work(self):
+            return self.calls
+
+    svc = S(max_failures=3, backoff=0)
+    svc.start()
+    first = svc.work()
+    time.sleep(0.01)
+    first.cancel()
+    assert svc.work().result(TIMEOUT) == 3
+    finish(svc)
+    assert svc.status.state is not State.FAILED

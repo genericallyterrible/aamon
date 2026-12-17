@@ -178,7 +178,7 @@ class Recorder(Service):
     ):
         self.events: list[str] = []
         self.statuses: list[Status] = []
-        self.status_threads = set()
+        self.status_threads: set[threading.Thread] = set()
         self.setup_hook = setup_hook
         self.teardown_hook = teardown_hook
         self.status_hook = status_hook
@@ -369,6 +369,23 @@ def chaos():
 # ---------------------------------------------------------------------------
 
 
+def wait_for_events(
+    svc: Recorder,
+    expected: list[str],
+    timeout: float = TIMEOUT,
+    delay: float = 0.005,
+) -> None:
+    """Assert `svc.events` becomes `expected`.
+
+    A permanently failed future resolves before teardown runs, so the events
+    can lag behind the caller by a moment.
+    """
+    deadline = time.monotonic() + timeout
+    while svc.events != expected and time.monotonic() < deadline:
+        time.sleep(delay)
+    assert svc.events == expected
+
+
 def test_state_values():
     assert [s.value for s in State] == [
         "pending",
@@ -543,20 +560,17 @@ def test_background_preserves_metadata():
 def test_thread_names_and_daemon_flag(make: MakeType):
     svc = make()
     assert svc._worker.name == "Recorder"
-    assert svc._notifier.name == "Recorder-status"
     # Non-daemon by default: see test_forgetting_stop_blocks_interpreter_exit.
     assert not svc._worker.daemon
-    assert not svc._notifier.daemon
     assert svc.daemon is False
 
 
 @pytest.mark.parametrize("daemon", [False, True])
 @pytest.mark.parametrize("cls", [Recorder, Poller])
-def test_daemon_sets_both_threads(cls, daemon: bool):
+def test_daemon_sets_the_worker_thread(cls, daemon: bool):
     svc = cls(daemon=daemon)  # never started, so there is nothing to clean up
     assert svc.daemon is daemon
     assert svc._worker.daemon is daemon
-    assert svc._notifier.daemon is daemon
 
 
 def test_logger_name():
@@ -712,13 +726,13 @@ def test_concurrent_start_and_enter(monkeypatch, methods: list[str]):
     """One caller wins each of start and `with`. Losers raise only once the
     threads are running."""
     svc = Recorder()
-    real_start = svc._notifier.start
+    real_start = svc._worker.start
 
     def slow_start():
         time.sleep(0.05)  # hold the winner inside start()
         real_start()
 
-    monkeypatch.setattr(svc._notifier, "start", slow_start)
+    monkeypatch.setattr(svc._worker, "start", slow_start)
     barrier = threading.Barrier(8)
     won: list[str] = []
     lost: list[bool] = []  # whether the worker was running when each caller lost
@@ -839,7 +853,7 @@ def test_teardown_runs_once_on_stop(make: MakeType):
     svc = make()
     svc.echo(1).result(TIMEOUT)
     finish(svc)
-    assert svc.events == ["setup", "teardown"]
+    wait_for_events(svc, ["setup", "teardown"])
 
 
 def test_warm_up_runs_setup_and_counts_as_a_completed_task(make: MakeType):
@@ -858,9 +872,9 @@ def test_setup_is_back_in_effect_after_a_recovered_failure(make: MakeType):
     only ever runs setup if no task has run yet."""
     svc = make(backoff=0, max_failures=3)
     assert svc.call(Flaky(1)).result(TIMEOUT) == "ok"
-    assert svc.events == ["setup", "teardown", "setup"]
+    wait_for_events(svc, ["setup", "teardown", "setup"])
     svc.warm_up().result(TIMEOUT)
-    assert svc.events == ["setup", "teardown", "setup"]
+    wait_for_events(svc, ["setup", "teardown", "setup"])
 
 
 def test_status_returns_to_idle_after_work(make: MakeType):
@@ -890,7 +904,7 @@ def test_retries_until_success(make: MakeType):
     flaky = Flaky(2)
     assert svc.call(flaky).result(TIMEOUT) == "ok"
     assert flaky.calls == 3
-    assert svc.events == ["setup", "teardown", "setup", "teardown", "setup"]
+    wait_for_events(svc, ["setup", "teardown", "setup", "teardown", "setup"])
     status = svc.status
     assert (
         status.completed,
@@ -949,7 +963,7 @@ def test_setup_failing_every_time_gives_up(make: MakeType):
         future.result(TIMEOUT)
     assert svc.join(TIMEOUT)
     assert svc.status.state is State.FAILED
-    assert svc.events == ["setup", "teardown", "setup", "teardown"]
+    wait_for_events(svc, ["setup", "teardown", "setup", "teardown"])
 
 
 def test_teardown_exception_is_logged_and_retry_continues(make: MakeType, caplog):
@@ -1189,9 +1203,9 @@ def test_forgiving_fails_only_that_task(make: MakeType):
 def test_forgiving_tears_down_and_sets_up_again(make: MakeType):
     svc = make(backoff=0, max_failures=2, failure_behavior=FailureBehavior.FORGIVING)
     assert isinstance(svc.call(Flaky(10)).exception(TIMEOUT), ValueError)
-    assert svc.events == ["setup", "teardown", "setup", "teardown"]
+    wait_for_events(svc, ["setup", "teardown", "setup", "teardown"])
     assert svc.echo(1).result(TIMEOUT) == 1
-    assert svc.events == ["setup", "teardown", "setup", "teardown", "setup"]
+    wait_for_events(svc, ["setup", "teardown", "setup", "teardown", "setup"])
 
 
 def test_forgiving_give_up_status_sequence(make: MakeType):
@@ -1294,7 +1308,7 @@ def test_forgiving_survives_setup_failing_every_time(make: MakeType):
             future.result(TIMEOUT)
     assert svc.status.accepting
     assert svc.status.lifetime_failures == 4  # two rounds of two attempts
-    assert svc.events == ["setup", "teardown"] * 4
+    wait_for_events(svc, ["setup", "teardown"] * 4)
     assert finish(svc).state is State.STOPPED
 
 
@@ -1551,7 +1565,7 @@ def test_context_manager_drains_on_normal_exit():
         futures = [svc.echo(i) for i in range(10)]
     assert [f.result(0) for f in futures] == list(range(10))
     assert svc.status.state is State.STOPPED
-    assert not svc._worker.is_alive() and not svc._notifier.is_alive()
+    assert not svc._worker.is_alive()
 
 
 def test_context_manager_cancels_when_block_raises():
@@ -1586,40 +1600,6 @@ def test_join_timeout_returns_false_while_task_runs(make: MakeType):
 def test_join_before_stop_times_out(make: MakeType):
     svc = make()
     assert svc.join(0.05) is False
-
-
-def test_join_timeout_is_shared_between_both_threads(
-    make: MakeType, monkeypatch: pytest.MonkeyPatch
-):
-    """The notifier gets what the worker left of the timeout, not all of it."""
-    release = threading.Event()
-    svc = make(status_hook=lambda s: release.wait(TIMEOUT) if s.is_finished else None)
-    gate = Gate()
-    svc.hold(gate)
-    gate.wait_started()
-    svc.stop()
-    real_worker_join, real_notifier_join = svc._worker.join, svc._notifier.join
-    notifier_timeouts: list[float | None] = []
-
-    def worker_join(timeout=None):
-        # Only now has the clock for join() started, so the worker is waited
-        # for at least 0.1s, however slow the machine is.
-        threading.Timer(0.1, gate.release.set).start()
-        return real_worker_join(timeout)
-
-    def notifier_join(timeout=None):
-        notifier_timeouts.append(timeout)
-        return real_notifier_join(timeout)
-
-    monkeypatch.setattr(svc._worker, "join", worker_join)
-    monkeypatch.setattr(svc._notifier, "join", notifier_join)
-    assert svc.join(0.3) is False  # the notifier is held by status_hook
-    [left] = notifier_timeouts
-    assert left is not None
-    assert left < 0.3 - 0.05  # not another whole 0.3
-    release.set()
-    monkeypatch.undo()
-    assert svc.join(TIMEOUT)
 
 
 # ---------------------------------------------------------------------------
@@ -1767,7 +1747,7 @@ def test_cancel_during_setup_still_tears_down(make: MakeType):
     with pytest.raises(CancelledError):
         future.result(TIMEOUT)
     assert svc.join(TIMEOUT)
-    assert svc.events == ["setup", "teardown"]
+    wait_for_events(svc, ["setup", "teardown"])
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
@@ -1841,34 +1821,11 @@ def test_initial_status_is_delivered_first(make: MakeType):
     check_history(svc.statuses, final)
 
 
-def test_on_status_runs_on_its_own_thread(make: MakeType):
+def test_on_status_runs_on_the_worker_thread(make: MakeType):
     svc = make()
     svc.echo(1).result(TIMEOUT)
     finish(svc)
-    assert svc.status_threads == {svc._notifier}
-
-
-def test_slow_on_status_does_not_block_worker(make: MakeType):
-    release = threading.Event()
-    svc = make(status_hook=lambda s: release.wait(TIMEOUT))
-    futures = [svc.echo(i) for i in range(20)]
-    assert [f.result(TIMEOUT) for f in futures] == list(range(20))
-    assert svc.status.completed == 20
-    assert len(svc.statuses) <= 1  # still stuck on the first delivery
-    release.set()
-    final = finish(svc)
-    check_history(svc.statuses, final)
-
-
-def test_join_waits_for_status_backlog(make: MakeType):
-    release = threading.Event()
-    svc = make(status_hook=lambda s: release.wait(TIMEOUT))
-    svc.stop()
-    wait_until(lambda: not svc._worker.is_alive(), message="worker exit")
-    assert svc.join(0.05) is False  # worker is done but statuses are not
-    release.set()
-    assert svc.join(TIMEOUT)
-    assert svc.statuses[-1] is svc.status
+    assert svc.status_threads == {svc._worker}
 
 
 def test_on_status_exceptions_are_logged_and_delivery_continues(make: MakeType, caplog):
@@ -1993,7 +1950,7 @@ def test_base_exception_in_task_crashes_worker(
     status = svc.status
     assert status.state is State.FAILED
     assert status.error is error
-    assert svc.events == ["setup", "teardown"]
+    wait_for_events(svc, ["setup", "teardown"])
     # Rough edge: the exception escapes the worker thread. For SystemExit the
     # default excepthook says nothing, so a sys.exit() in a task quietly
     # kills the service, not the program.
@@ -2015,7 +1972,7 @@ def test_base_exception_in_setup_crashes_worker(make: MakeType, thread_exception
     assert future.exception(TIMEOUT) is error
     assert svc.join(TIMEOUT)
     assert svc.status.state is State.FAILED
-    assert svc.events == ["setup", "teardown"]
+    wait_for_events(svc, ["setup", "teardown"])
     assert len(thread_exceptions) == 1
 
 
@@ -2467,9 +2424,8 @@ def test_cancel_directive_is_not_a_failure_for_either_behavior(
 def test_base_exception_in_done_callback_of_a_cancelled_task_crashes_with_that_error(
     make: MakeType, thread_exceptions
 ):
-    """The callback's error is what the crash reports. Unlike after a result, the
-    tasks still queued get that error instead of being cancelled, as when a
-    refused REQUEUE is cancelled: the job is already off the queue."""
+    """The callback's error is what the crash reports, and the tasks still
+    queued are cancelled."""
     svc = make()
     gate = Gate()
     error = Boom()
@@ -2483,7 +2439,7 @@ def test_base_exception_in_done_callback_of_a_cancelled_task_crashes_with_that_e
     gate.release.set()
     assert svc.join(TIMEOUT)
     assert future.cancelled()
-    assert queued.exception(TIMEOUT) is error
+    assert queued.cancelled()
     assert svc.status.state is State.FAILED
     assert svc.status.error is error
     assert [a.exc_value for a in thread_exceptions] == [error]
@@ -2510,7 +2466,7 @@ def test_unrecoverable_in_a_task_is_not_retried(
     assert calls == [1]
     assert svc.status.lifetime_failures == 1
     assert error.__cause__ is None
-    assert svc.events[:2] == ["setup", "teardown"]  # failures still tear down
+    wait_for_events(svc, ["setup", "teardown"])  # failures still tear down
 
 
 def test_unrecoverable_gives_up_on_everything_when_strict(make: MakeType):
@@ -2859,29 +2815,16 @@ def span_of_gaps(starts: list[float], at_least: float) -> float:
     return starts[-1] - starts[0]
 
 
-def test_interval_is_measured_from_round_start(make: MakeType):
-    """The time the tasks take is not added to the schedule."""
-    interval, duration, turns = 0.4, 0.3, 3
+def test_interval_is_measured_from_requeue(make: MakeType):
+    """A requeued task waits `interval` after its turn ends."""
+    interval, duration, turns = 0.3, 0.2, 3
 
     def measure() -> float:
         starts = run_turns(make(interval=interval), duration, turns)
-        return span_of_gaps(starts, at_least=interval)
+        return span_of_gaps(starts, at_least=interval + duration)
 
-    # Measured from the end of each round, a gap would be interval + duration.
     gaps = turns - 1
-    fast_enough(measure, limit=gaps * (interval + duration / 2))
-
-
-def test_overrunning_round_is_followed_at_once(make: MakeType):
-    interval, duration, turns = 0.3, 0.5, 3
-
-    def measure() -> float:
-        starts = run_turns(make(interval=interval), duration, turns)
-        return span_of_gaps(starts, at_least=duration)
-
-    # Waiting out another interval after the round, a gap would be longer by it.
-    gaps = turns - 1
-    fast_enough(measure, limit=gaps * (duration + interval / 2))
+    fast_enough(measure, limit=gaps * (interval + duration + interval / 2))
 
 
 def test_zero_interval_does_not_starve_new_tasks(make: MakeType):
@@ -2956,7 +2899,7 @@ def test_task_after_the_deadline_is_polled_for_at_once(make: MakeType):
     finish(svc)
     # Waiting for a round that is already due would show as WAITING.
     assert State.WAITING not in [s.state for s in svc.statuses]
-    assert svc.events == ["setup", "poll", "poll", "teardown"]
+    wait_for_events(svc, ["setup", "poll", "poll", "teardown"])
 
 
 def test_task_requeues_until_the_polled_state_is_done(make: MakeType):
@@ -2982,7 +2925,7 @@ def test_task_cancels_when_the_polled_state_says_it_is_gone(make: MakeType):
 def test_poll_failure_is_retried_after_a_fresh_setup(make: MakeType):
     svc = make(Poller, backoff=0, poll_hook=Flaky(1))
     assert svc.echo(1).result(TIMEOUT) == 1
-    assert svc.events == ["setup", "poll", "teardown", "setup", "poll"]
+    wait_for_events(svc, ["setup", "poll", "teardown", "setup", "poll"])
     assert svc.status.lifetime_failures == 1
 
 
@@ -3013,7 +2956,7 @@ def test_forgiving_polls_again_after_giving_up_on_a_round(make: MakeType):
 def test_task_failure_polls_again_without_waiting(make: MakeType):
     svc = make(Poller, backoff=0, interval=60)
     assert svc.call(Flaky(1)).result(TIMEOUT) == "ok"
-    assert svc.events == ["setup", "poll", "teardown", "setup", "poll"]
+    wait_for_events(svc, ["setup", "poll", "teardown", "setup", "poll"])
 
 
 @pytest.mark.parametrize("drain", [True, False])
@@ -3044,7 +2987,7 @@ def test_cancel_interrupts_poll(make: MakeType):
     svc.cancel()
     assert svc.join(TIMEOUT)
     assert future.cancelled()
-    assert svc.events == ["setup", "poll", "teardown"]
+    wait_for_events(svc, ["setup", "poll", "teardown"])
 
 
 def test_join_in_poll_fails_the_service(make: MakeType, thread_exceptions):
@@ -3803,15 +3746,23 @@ def test_third_ctrl_c_abandons_the_stuck_task(child):
     exit gives up on the worker, without teardown."""
     c = child(
         """
+        import threading
+
+        def watch(svc):
+            while not svc.status.stopping:
+                time.sleep(0.005)
+            say("cancelled")
+
         with Svc() as svc:
             future = svc.blocking(0, 30)
+            threading.Thread(target=watch, args=(svc,), daemon=True).start()
             say("ready")
             future.result()
         """
     )
     c.expect("start 0")
     c.expect("ready")
-    c.interrupt_until(lambda: c.seen("stopping"), "cancel")  # now in join()
+    c.interrupt_until(lambda: c.seen("cancelled"), "cancel")  # now in join()
     # The main thread is then done, and the interpreter waits for the worker.
     c.interrupt_until(c.interrupted_twice, "second KeyboardInterrupt")
     c.interrupt_until(lambda: c.exited, "exit")
@@ -3958,18 +3909,15 @@ def test_teardown_crash_after_task_crash_reports_the_later_error(
     assert [a.exc_value for a in thread_exceptions] == [second]
 
 
-@pytest.mark.parametrize("failing", ["worker", "notifier"])
-def test_thread_start_failure_fails_the_service(monkeypatch, failing):
-    """Either way the service ends FAILED, and futures queued while it was
-    starting are cancelled."""
+def test_thread_start_failure_fails_the_service(monkeypatch):
+    """The service ends FAILED, and futures queued while it was starting are
+    cancelled."""
     queued: list[Future] = []
 
     class FailingThread(threading.Thread):
         def start(self):
-            if self.name.endswith("-status") == (failing == "notifier"):
-                queued.extend(svc.echo(i) for i in range(3))
-                raise RuntimeError("can't start new thread")
-            super().start()
+            queued.extend(svc.echo(i) for i in range(3))
+            raise RuntimeError("can't start new thread")
 
     monkeypatch.setattr(service_module, "Thread", FailingThread)
     svc = Recorder()
@@ -3985,38 +3933,5 @@ def test_thread_start_failure_fails_the_service(monkeypatch, failing):
     # join() raises for a thread that never started.
     with pytest.raises(RuntimeError, match="before it is started"):
         svc.join(0)  # rough edge: pinned so a fix shows up here
-    if svc._notifier.ident is not None:
-        svc._notifier.join(TIMEOUT)
     svc.stop()  # stopping an already-finished service is still a no-op
     svc.cancel()
-
-
-@pytest.mark.parametrize("failing", ["worker", "notifier"])
-def test_thread_start_failure_leaks_no_threads(monkeypatch, failing):
-    """Regression (bug 4): whichever thread fails to start, none are left running."""
-    created: list[FailingThread] = []
-
-    class FailingThread(threading.Thread):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            created.append(self)
-
-        def start(self):
-            if self.name.endswith("-status") == (failing == "notifier"):
-                raise RuntimeError("can't start new thread")
-            super().start()
-
-    monkeypatch.setattr(service_module, "Thread", FailingThread)
-    with pytest.raises(RuntimeError, match="can't start"):
-        Recorder().start()
-    leaked = [t for t in created if t.is_alive()]
-    try:
-        for t in leaked:
-            t.join(TIMEOUT)
-        assert not any(t.is_alive() for t in leaked)
-    finally:
-        for t in leaked:  # clean up, so the leak check doesn't fail too
-            if t.is_alive():
-                # the worker shuts its queues itself
-                t._target.__self__.cancel()  # pyright: ignore[reportAttributeAccessIssue]
-                t.join(TIMEOUT)
