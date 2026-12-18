@@ -531,9 +531,11 @@ class Service:
 
         # Shared between threads, guarded by `_lock`.
         self._lock = RLock()
-        """Guards `_mode`, `_inbox`, `_status`, `_started` and `_entered`. It also
-        keeps `_status` and its delivery in the same order, and makes `start`
-        and `__enter__` atomic. Reentrant, as they call each other."""
+        """Guards `_mode`, `_status`, `_started` and `_entered`. It makes checking
+        `_mode` and appending to `_inbox` one step, so no job is queued once the
+        scheduler has decided to exit. It also keeps `_status` and its delivery
+        in the same order, and makes `start` and `__enter__` atomic. Reentrant,
+        as they call each other."""
         self._status = Status(
             max_failures=self.max_failures,
             failure_behavior=self.failure_behavior,
@@ -559,8 +561,6 @@ class Service:
         """Wakes the scheduler, which is its only waiter."""
         self._ready: deque[_Job] = deque()
         """Jobs to start now, in order."""
-        self._held: deque[_Job] = deque()
-        """Requeued jobs that wait for the next tick. Only a `PollingService` has any."""
         self._running: dict[asyncio.Task[None], _Job] = {}
         """Attempts that have started and not finished."""
         self._preparing: asyncio.Task[BaseException | None] | None = None
@@ -771,8 +771,11 @@ class Service:
 
     def _hold(self, job: _Job) -> None:
         """Queue a job that returned `REQUEUE` behind the tasks already queued."""
-        with self._lock:
-            self._inbox.append(job)
+        self._inbox.append(job)
+
+    def _waiting(self) -> tuple[deque[_Job], ...]:
+        """The queues of jobs that wait for `_release`."""
+        return (self._inbox,)
 
     def _release(self, *, flush: bool) -> float | None:
         """Move the jobs that can run now into `_ready`.
@@ -824,7 +827,7 @@ class Service:
             with self._lock:
                 if delay is None and self._inbox:
                     continue  # queued just after the release looked, so due now
-                pending = bool(self._inbox or self._held)
+                pending = any(self._waiting())
                 if self._mode is not _Mode.RUN and not (pending or self._running):
                     self._mode = max(self._mode, _Mode.ABORT)  # refuse follow-ups
                     return
@@ -1083,7 +1086,7 @@ class Service:
     def _cancel_queued(self) -> None:
         """Cancel every job that has no attempt running or being recovered."""
         self._prepare_failures = 0
-        for jobs in (self._ready, self._held, self._inbox):
+        for jobs in (self._ready, *self._waiting()):
             while jobs:
                 self._drop(jobs.popleft().future)
 
@@ -1281,6 +1284,8 @@ class PollingService(Service):
             daemon=daemon,
         )
         self.interval = interval
+        self._held: deque[_Job] = deque()
+        """Requeued jobs that wait for the next tick."""
         self._due = -math.inf
         """The `time.monotonic` value of the next tick."""
 
@@ -1301,8 +1306,11 @@ class PollingService(Service):
     def _hold(self, job: _Job) -> None:
         self._held.append(job)  # until the next tick
 
+    def _waiting(self) -> tuple[deque[_Job], ...]:
+        return (self._held, self._inbox)
+
     def _release(self, *, flush: bool) -> float | None:
-        if not (self._held or self._inbox):
+        if not any(self._waiting()):
             return None
         now = time.monotonic()
         if not flush and now < self._due:

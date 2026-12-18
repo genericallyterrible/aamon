@@ -52,10 +52,10 @@ import time
 import traceback
 import types
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from concurrent.futures import CancelledError, Future
 from pathlib import Path
-from typing import Any, Coroutine, Protocol, overload
+from typing import Any, Protocol, overload
 
 import pytest
 
