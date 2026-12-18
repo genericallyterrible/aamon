@@ -4,7 +4,7 @@ requires-python = ">=3.13"
 
 [[package]]
 name = "aamon"
-version = "0.2.0a3"
+version = "0.2.0a4"
 source = { editable = "." }
 
 [package.dev-dependencies]
