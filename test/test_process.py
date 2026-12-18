@@ -125,20 +125,34 @@ def test_exception_inside_with_block_still_exits():
 
 
 CHILD_PRELUDE = """
-import asyncio, sys, time
+import asyncio, sys, threading, time
 def say(*args):
     # One write per line, so lines from the worker and main don't interleave.
     sys.stdout.write(" ".join(map(str, args)) + "\\n")
     sys.stdout.flush()
 
 class Svc(service.Service):
-    said_stopping = False
+    def __init__(self, **kwargs):
+        self._stopping_said = threading.Lock()  # taken once, by whoever says it
+        super().__init__(**kwargs)
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _say_stopping(self):
+        # Lets a test know that stop() or cancel() has been called.
+        if self._stopping_said.acquire(blocking=False):
+            say("stopping")
 
     def on_status(self, status):
-        # Lets a test know that stop() or cancel() has been called.
-        if status.stopping and not self.said_stopping:
-            self.said_stopping = True
-            say("stopping")
+        # Runs on the loop, so before teardown, but not while a ``def`` task
+        # holds the loop.
+        if status.stopping:
+            self._say_stopping()
+
+    def _watch(self):
+        # Reads the status itself, so it also tells when the loop is held up.
+        while not self.status.stopping:
+            time.sleep(0.005)
+        self._say_stopping()
 
     def teardown(self):
         say("teardown")
