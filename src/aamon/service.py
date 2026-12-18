@@ -973,7 +973,8 @@ class Service:
         An abort cuts the wait short.
         """
         recovery = self._recovery
-        assert recovery is not None
+        if not recovery:
+            return
         while self._running:
             if self._aborting:
                 self._cancel_queued()
@@ -1016,8 +1017,7 @@ class Service:
             self._stale = False
             if self._prepare_failures:
                 self._prepare_failures = 0
-                if not self._recovery:
-                    self._update(consecutive_failures=0, error=None)
+                self._update(consecutive_failures=0, error=None)
         elif isinstance(error, asyncio.CancelledError) and self._mode is _Mode.CANCEL:
             pass  # `cancel` interrupted it, and the scheduler drops what is queued
         elif isinstance(error, Exception):
