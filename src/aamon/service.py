@@ -21,6 +21,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum, StrEnum
 from queue import ShutDown
 from threading import RLock, Thread, current_thread
+from types import TracebackType
 from typing import Any, Concatenate, Final, Self, overload
 
 _logger = logging.getLogger(__name__)
@@ -240,12 +241,17 @@ class _Mode(IntEnum):
     CANCEL = 3
 
 
+type _SyncTaskResult[R] = R | Directive
+type _AsyncTaskResult[R] = Coroutine[Any, None, _SyncTaskResult[R]]
+type _TaskResult[R] = _SyncTaskResult[R] | _AsyncTaskResult[R]
+
+
 @dataclass(slots=True, eq=False)
 class _Job:
     """A queued task."""
 
-    future: Future
-    call: Callable[[], object]
+    future: Future[Any]
+    call: Callable[[], _TaskResult[Any]]
     """Calls the method. It returns a result, or a coroutine for one."""
     failures: int = 0
     """Failed attempts since the task last ran cleanly."""
@@ -295,11 +301,12 @@ def _collapse(error: BaseException) -> BaseException:
     """
     if not isinstance(error, BaseExceptionGroup):
         return error
-    leaf, rest = error.split(Unrecoverable)
-    if leaf is None:
+    found, rest = error.split(Unrecoverable)
+    if found is None:
         return error
     if rest is not None and rest.split(Exception)[1] is not None:
         return error
+    leaf: BaseException = found
     while isinstance(leaf, BaseExceptionGroup):
         leaf = leaf.exceptions[0]
     return leaf
@@ -380,7 +387,7 @@ def background[S: "Service", **P, R](
     return enqueue
 
 
-def _cancel(future: Future) -> None:
+def _cancel(future: Future[Any]) -> None:
     """Cancel a pending future and wake its waiters. Call once per job."""
     try:
         future.cancel()
@@ -389,8 +396,10 @@ def _cancel(future: Future) -> None:
             future.set_running_or_notify_cancel()
 
 
-def _settle(
-    future: Future, result: object = None, error: BaseException | None = None
+def _settle[T](
+    future: Future[T | None],
+    result: T | None = None,
+    error: BaseException | None = None,
 ) -> None:
     """Give `future` its outcome, unless it has one or the caller cancelled it."""
     if future.done() and not future.cancelled():
@@ -748,7 +757,12 @@ class Service:
                 self.start()
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         """Drain the queue, or cancel if the block raised, then `join`.
 
         If stopping or waiting is itself interrupted, for example by Ctrl+C
@@ -1060,10 +1074,10 @@ class Service:
 
     # ---- outcomes ----
 
-    def _resolve(
+    def _resolve[T](
         self,
-        future: Future,
-        result: object = None,
+        future: Future[T | None],
+        result: T | None = None,
         error: BaseException | None = None,
     ) -> None:
         """Give `future` its outcome. A done callback can crash the service."""
@@ -1074,7 +1088,7 @@ class Service:
         except BaseException as e:  # noqa: BLE001
             self._crash(e)
 
-    def _drop(self, future: Future) -> None:
+    def _drop(self, future: Future[Any]) -> None:
         """Cancel `future`. Call once per job."""
         try:
             _cancel(future)
