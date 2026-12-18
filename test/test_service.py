@@ -31,6 +31,7 @@ can be paused for a few hundred milliseconds. So:
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import dataclasses
 import gc
@@ -54,7 +55,7 @@ import weakref
 from collections.abc import Callable
 from concurrent.futures import CancelledError, Future
 from pathlib import Path
-from typing import Any, Protocol, overload
+from typing import Any, Coroutine, Protocol, overload
 
 import pytest
 
@@ -66,7 +67,6 @@ from aamon.service import (
     FailureBehavior,
     PollingService,
     Service,
-    ServiceCancelledException,
     State,
     Status,
     Unrecoverable,
@@ -137,6 +137,7 @@ class Gate:
         self.release = threading.Event()
 
     def wait_started(self):
+        """Wait until `started` is set, signaling that something is at the gate."""
         assert self.started.wait(TIMEOUT), "task never started"
 
 
@@ -184,7 +185,7 @@ class Recorder(Service):
         self.status_hook = status_hook
         super().__init__(**kwargs)
 
-    def setup(self):
+    def setup(self) -> Coroutine[Any, Any, None] | None:
         self.events.append("setup")
         if self.setup_hook:
             self.setup_hook()
@@ -214,16 +215,28 @@ class Recorder(Service):
         return (value, kwargs) if kwargs else value
 
     @background
+    def warm_up(self) -> None:
+        """Do nothing, so that `setup` is guaranteed to have run."""
+
+    @background
     def call[R](self, fn: Callable[..., R], /, *args, **kwargs) -> R:
         return fn(*args, **kwargs)
 
     @background
     def hold(self, gate: Gate, result="held") -> str:
-        """Block until the gate is released. cancel() can interrupt it."""
+        """Block the loop until the gate is released."""
+        gate.started.set()
+        if not gate.release.wait(TIMEOUT):
+            raise AssertionError("gate never released")
+        return result
+
+    @background
+    async def hold_async(self, gate: Gate, result="held") -> str:
+        """Wait until the gate is released, without blocking. cancel() interrupts it."""
         gate.started.set()
         deadline = time.monotonic() + TIMEOUT
-        while not gate.release.wait(0.002):
-            self.checkpoint()
+        while not gate.release.is_set():
+            await asyncio.sleep(0.002)
             if time.monotonic() > deadline:
                 raise AssertionError("gate never released")
         return result
@@ -236,7 +249,7 @@ class Poller(Recorder, PollingService):
         self.poll_hook = poll_hook
         super().__init__(**kwargs)
 
-    def poll(self):
+    def poll(self) -> Coroutine[Any, Any, None] | None:
         self.events.append("poll")
         if self.poll_hook:
             self.poll_hook()
@@ -470,11 +483,10 @@ def test_status_retry_in(monkeypatch):
     assert Status(1, retry_at=now + 10).retry_in == 10
 
 
-@pytest.mark.parametrize("exc_type", [ServiceCancelledException, Unrecoverable])
-def test_control_exceptions_are_not_exceptions(exc_type: type[BaseException]):
-    """So ``except Exception`` in a task can't swallow them."""
-    assert issubclass(exc_type, BaseException)
-    assert not issubclass(exc_type, Exception)
+def test_unrecoverable_is_not_an_exception():
+    """So ``except Exception`` in a task can't swallow it."""
+    assert issubclass(Unrecoverable, BaseException)
+    assert not issubclass(Unrecoverable, Exception)
 
 
 def test_directive_values():
@@ -495,12 +507,11 @@ def test_unrecoverable_wraps_an_exception():
     "bad",
     [
         KeyboardInterrupt(),
-        ServiceCancelledException(),
         Unrecoverable(ValueError()),
         "text",
         None,
     ],
-    ids=["keyboard_interrupt", "cancelled", "another_wrapper", "str", "none"],
+    ids=["keyboard_interrupt", "another_wrapper", "str", "none"],
 )
 def test_unrecoverable_refuses_anything_but_an_exception(bad):
     """The wrapper exists to be unpacked into an Exception, so it must hold one."""
@@ -516,12 +527,9 @@ def test_public_service_api():
         "on_status",
         "status",
         "start",
-        "warm_up",
         "stop",
         "cancel",
         "join",
-        "checkpoint",
-        "sleep",
     }
     assert isinstance(inspect.getattr_static(Service, "status"), property)
 
@@ -534,7 +542,6 @@ def test_constructor_signature():
         ("failure_behavior", kw, FailureBehavior.STRICT),
         ("backoff", kw, 0.5),
         ("max_backoff", kw, 30.0),
-        ("interval", kw, 0.5),
         ("daemon", kw, False),
     ]
 
@@ -547,7 +554,6 @@ def test_method_signatures():
     assert sig(Service.stop).parameters["drain"].kind is inspect.Parameter.KEYWORD_ONLY
     assert list(sig(Service.join).parameters) == ["self", "timeout"]
     assert sig(Service.join).parameters["timeout"].default is None
-    assert list(sig(Service.sleep).parameters) == ["self", "seconds"]
 
 
 def test_background_preserves_metadata():
@@ -593,13 +599,8 @@ def test_logger_name():
         ({"backoff": math.inf}, "backoff"),
         ({"backoff": math.nan}, "backoff"),
         ({"max_backoff": -1}, "max_backoff"),
-        ({"max_backoff": threading.TIMEOUT_MAX * 2}, "max_backoff"),
         ({"max_backoff": math.inf}, "max_backoff"),
         ({"max_backoff": math.nan}, "max_backoff"),
-        ({"interval": -1}, "interval"),
-        ({"interval": threading.TIMEOUT_MAX * 2}, "interval"),
-        ({"interval": math.inf}, "interval"),
-        ({"interval": math.nan}, "interval"),
     ],
 )
 def test_invalid_arguments_raise_before_threads_start(kwargs, message):
@@ -607,6 +608,19 @@ def test_invalid_arguments_raise_before_threads_start(kwargs, message):
     with pytest.raises(ValueError, match=message):
         Recorder(**kwargs)
     assert threading.active_count() == before
+
+
+@pytest.mark.parametrize("interval", [-1, math.inf, math.nan])
+def test_invalid_interval_raises_before_threads_start(interval):
+    before = threading.active_count()
+    with pytest.raises(ValueError, match="interval"):
+        Poller(interval=interval)
+    assert threading.active_count() == before
+
+
+def test_plain_service_takes_no_interval():
+    with pytest.raises(TypeError):
+        Recorder(interval=1)  # type: ignore[call-arg]
 
 
 def test_arguments_are_keyword_only():
@@ -624,8 +638,6 @@ def test_arguments_are_keyword_only():
         {"max_backoff": 0},
         {"max_backoff": threading.TIMEOUT_MAX},
         {"backoff": 100, "max_backoff": 0.01},
-        {"interval": 0},
-        {"interval": threading.TIMEOUT_MAX},
     ],
 )
 def test_boundary_arguments_are_accepted(make: MakeType, kwargs):
@@ -633,9 +645,20 @@ def test_boundary_arguments_are_accepted(make: MakeType, kwargs):
     assert svc.echo(1).result(TIMEOUT) == 1
 
 
-def test_base_service_is_usable_directly():
-    with Service() as svc:
-        assert svc.warm_up().result(TIMEOUT) is None
+@pytest.mark.parametrize("interval", [0, threading.TIMEOUT_MAX])
+def test_boundary_intervals_are_accepted(make: MakeType, interval):
+    svc = make(Poller, interval=interval)
+    assert svc.echo(1).result(TIMEOUT) == 1
+
+
+def test_base_service_is_usable_without_overrides():
+    class Plain(Service):
+        @background
+        def one(self):
+            return 1
+
+    with Plain() as svc:
+        assert svc.one().result(TIMEOUT) == 1
     assert svc.status.state is State.STOPPED
     assert svc.status.completed == 1
 
@@ -1347,14 +1370,12 @@ def test_forgiving_cancel_interrupts_the_task_and_stops(make: MakeType):
     """FORGIVING is about failures: cancellation still stops everything."""
     svc = make(failure_behavior=FailureBehavior.FORGIVING)
     gate = Gate()
-    running = svc.hold(gate)
-    queued = svc.echo(1)
+    running = svc.hold_async(gate)
     gate.wait_started()
     svc.cancel()
     with pytest.raises(CancelledError):
         running.result(TIMEOUT)
     assert svc.join(TIMEOUT)
-    assert queued.cancelled()
     assert svc.status.state is State.STOPPED
 
 
@@ -1421,7 +1442,7 @@ def test_stop_without_drain_finishes_current_and_cancels_rest(make: MakeType):
     gate.wait_started()
     rest = [svc.echo(i) for i in range(5)]
     svc.stop(drain=False)
-    gate.release.set()  # stop() doesn't interrupt checkpoint(), only cancel() does
+    gate.release.set()  # stop() lets the running task finish
     assert first.result(TIMEOUT) == "held"
     assert svc.join(TIMEOUT)
     assert all(f.cancelled() for f in rest)
@@ -1574,13 +1595,11 @@ def test_context_manager_cancels_when_block_raises():
     # inside the block are "possibly unbound" after it.
     futures: list[Future] = []
     with pytest.raises(KeyError), Recorder() as svc:
-        futures += [svc.hold(gate), svc.echo(1)]
+        futures.append(svc.hold_async(gate))
         gate.wait_started()
         raise KeyError("boom")
-    running, queued = futures
     with pytest.raises(CancelledError):
-        running.result(0)
-    assert queued.cancelled()
+        futures[0].result(0)
     assert svc.status.state is State.STOPPED
 
 
@@ -1607,61 +1626,65 @@ def test_join_before_stop_times_out(make: MakeType):
 # ---------------------------------------------------------------------------
 
 
-def test_cancel_interrupts_sleep_promptly(make: MakeType):
+def test_cancel_interrupts_an_awaiting_task_promptly(make: MakeType):
     svc = make()
     started = threading.Event()
 
-    def task():
+    async def task():
         started.set()
-        svc.sleep(60)
+        await asyncio.sleep(60)
 
     future = svc.call(task)
     assert started.wait(TIMEOUT)
     start = time.monotonic()
     svc.cancel()
     with pytest.raises(CancelledError):
-        future.result(TIMEOUT)
+        future.result(TIMEOUT)  # pyright: ignore[reportUnusedCoroutine]
     assert time.monotonic() - start < TIMEOUT / 2  # not the 60s
     assert svc.join(TIMEOUT)
 
 
-def test_cancel_cancels_the_running_and_queued_futures(make: MakeType):
+def test_cancel_cancels_every_awaiting_future(make: MakeType):
+    svc = make()
+    gates = [Gate(), Gate()]
+    futures = [svc.hold_async(g) for g in gates]
+    for g in gates:
+        g.wait_started()
+    svc.cancel()
+    assert svc.join(TIMEOUT)
+    assert all(f.cancelled() for f in futures)
+
+
+def test_cancel_lets_a_def_task_finish(make: MakeType):
+    """A ``def`` task has no await for the cancellation to land on."""
     svc = make()
     gate = Gate()
     running = svc.hold(gate)
     queued = svc.echo(1)
     gate.wait_started()
     svc.cancel()
+    gate.release.set()
+    assert running.result(TIMEOUT) == "held"
     assert svc.join(TIMEOUT)
-    assert running.cancelled()
     assert queued.cancelled()
-
-
-def test_sleep_returns_normally_without_cancel(make: MakeType):
-    svc = make()
-    start = time.monotonic()
-    svc.call(svc.sleep, 0.05).result(TIMEOUT)
-    assert time.monotonic() - start >= 0.05 - SLACK
 
 
 def test_task_that_swallows_cancellation_completes(make: MakeType):
     svc = make()
     gate = Gate()
 
-    def task():
+    async def task():
         try:
             gate.started.set()
-            svc.sleep(60)
-        except ServiceCancelledException:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
             return "cleaned up"
 
     future = svc.call(task)
-    queued = svc.echo(1)
     gate.wait_started()
     svc.cancel()
     assert future.result(TIMEOUT) == "cleaned up"
     assert svc.join(TIMEOUT)
-    assert queued.cancelled()
 
 
 def test_task_that_reraises_cancellation_after_cleanup(make: MakeType):
@@ -1669,11 +1692,11 @@ def test_task_that_reraises_cancellation_after_cleanup(make: MakeType):
     gate = Gate()
     cleaned = []
 
-    def task():
+    async def task():
         try:
             gate.started.set()
-            svc.sleep(60)
-        except ServiceCancelledException:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
             cleaned.append(True)
             raise
 
@@ -1681,7 +1704,7 @@ def test_task_that_reraises_cancellation_after_cleanup(make: MakeType):
     gate.wait_started()
     svc.cancel()
     with pytest.raises(CancelledError):
-        future.result(TIMEOUT)
+        future.result(TIMEOUT)  # pyright: ignore[reportUnusedCoroutine]
     assert cleaned == [True]
 
 
@@ -1690,57 +1713,34 @@ def test_task_that_turns_cancellation_into_an_error_is_not_retried(make: MakeTyp
     gate = Gate()
     calls = []
 
-    def task():
+    async def task():
         calls.append(1)
         try:
             gate.started.set()
-            svc.sleep(60)
-        except ServiceCancelledException:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
             raise ValueError("converted") from None
 
     future = svc.call(task)
     gate.wait_started()
     svc.cancel()
     with pytest.raises(ValueError, match="converted"):
-        future.result(TIMEOUT)
+        future.result(TIMEOUT)  # pyright: ignore[reportUnusedCoroutine]
     assert svc.join(TIMEOUT)
     assert calls == [1]
     assert svc.status.state is State.STOPPED
 
 
-def test_raising_cancelled_exception_cancels_the_whole_service(make: MakeType):
-    """Rough edge: a task that raises CancelledException itself, without
-    cancel() being called, cancels the service."""
-    svc = make()
-    gate = Gate()
-    svc.hold(gate)
-    gate.wait_started()
-
-    def task():
-        raise ServiceCancelledException
-
-    future = svc.call(task)
-    queued = svc.echo(1)
-    gate.release.set()
-    with pytest.raises(CancelledError):
-        future.result(TIMEOUT)
-    assert svc.join(TIMEOUT)
-    assert queued.cancelled()
-    assert svc.status.stopping
-    with pytest.raises(queue.ShutDown):
-        svc.echo(2)
-
-
 def test_cancel_during_setup_still_tears_down(make: MakeType):
     started = threading.Event()
-    holder = {}
 
-    def setup_hook():
-        started.set()
-        holder["svc"].sleep(60)
+    class SlowSetup(Recorder):
+        async def setup(self):
+            super().setup()
+            started.set()
+            await asyncio.sleep(60)
 
-    svc = make(setup_hook=setup_hook)
-    holder["svc"] = svc
+    svc = make(SlowSetup)
     future = svc.echo(1)
     assert started.wait(TIMEOUT)
     svc.cancel()
@@ -1748,57 +1748,6 @@ def test_cancel_during_setup_still_tears_down(make: MakeType):
         future.result(TIMEOUT)
     assert svc.join(TIMEOUT)
     wait_for_events(svc, ["setup", "teardown"])
-
-
-@pytest.mark.parametrize("cancelled", [False, True])
-def test_checkpoint_and_sleep_refuse_other_threads(make: MakeType, cancelled):
-    svc = make()
-    if cancelled:
-        svc.cancel()
-    for call in (svc.checkpoint, lambda: svc.sleep(60)):
-        with pytest.raises(RuntimeError, match="@background task"):
-            call()
-
-
-def test_checkpoint_and_sleep_refuse_on_status(make: MakeType, caplog):
-    errors = []
-
-    class Sleeper(Recorder):
-        def on_status(self, status):
-            super().on_status(status)
-            try:
-                self.checkpoint()
-            except RuntimeError as e:
-                errors.append(e)
-
-    finish(make(Sleeper))
-    assert errors and all("@background task" in str(e) for e in errors)
-
-
-def test_checkpoint_works_in_setup(make: MakeType):
-    svc = make(setup_hook=lambda: svc.checkpoint())
-    assert svc.warm_up().result(TIMEOUT) is None
-
-
-def test_sleep_in_teardown_raises_runtime_error_which_is_logged(make: MakeType, caplog):
-    holder = {}
-    errors = []
-
-    def teardown_hook():
-        try:
-            holder["svc"].sleep(0)
-        except RuntimeError as e:
-            errors.append(e)
-            raise
-
-    svc = make(teardown_hook=teardown_hook)
-    holder["svc"] = svc
-    svc.warm_up().result(TIMEOUT)
-    with caplog.at_level(logging.ERROR, logger=service_module.__name__):
-        finish(svc)
-    assert len(errors) == 1 and "teardown" in str(errors[0])
-    assert any(r.getMessage() == "teardown failed" for r in caplog.records)
-    assert svc.status.state is State.STOPPED
 
 
 def test_cancel_with_no_work_stops_cleanly(make: MakeType):
@@ -2099,39 +2048,50 @@ def test_resource_errors_are_retried_like_any_exception(
     assert flaky.calls == 2
 
 
-def test_cancelled_exception_raised_by_final_teardown_fails_service(
-    make: MakeType, thread_exceptions
-):
-    """Rough edge: sleep() is refused in teardown, but raising the exception
-    directly is not, and at shutdown it is just another crash."""
-
-    def teardown_hook():
-        raise ServiceCancelledException
-
-    svc = make(teardown_hook=teardown_hook)
-    svc.warm_up().result(TIMEOUT)
-    finish(svc)
-    assert svc.status.state is State.FAILED
-    assert isinstance(svc.status.error, ServiceCancelledException)
-    assert len(thread_exceptions) == 1
-
-
 # ---------------------------------------------------------------------------
 # REQUEUE
 # ---------------------------------------------------------------------------
 
 
-def test_requeue_until_done(make: MakeType):
-    svc = make(interval=0.01)
+def test_plain_service_requeue_runs_the_task_again(make: MakeType):
+    svc = make()
     replies = iter([REQUEUE, REQUEUE, "done"])
     assert svc.call(lambda: next(replies)).result(TIMEOUT) == "done"
     assert svc.events == ["setup"]  # not a failure, so nothing is torn down
+    assert svc.status.completed == 1  # only the turn that returned counts
+
+
+def test_plain_service_requeue_goes_to_the_back_of_the_queue(make: MakeType):
+    svc = make()
+    gate = Gate()
+    order = []
+    replies = iter([REQUEUE, "done"])
+
+    def requeued():
+        order.append("a")
+        return next(replies)
+
+    holding = svc.hold(gate)
+    gate.wait_started()
+    first = svc.call(requeued)
+    second = svc.call(order.append, "b")
+    gate.release.set()
+    holding.result(TIMEOUT)
+    assert (first.result(TIMEOUT), second.result(TIMEOUT)) == ("done", None)
+    assert order == ["a", "b", "a"]
+
+
+def test_requeue_until_done(make: MakeType):
+    svc = make(Poller, interval=0.01)
+    replies = iter([REQUEUE, REQUEUE, "done"])
+    assert svc.call(lambda: next(replies)).result(TIMEOUT) == "done"
+    assert "teardown" not in svc.events  # not a failure, so nothing is torn down
     assert svc.status.completed == 1  # only the turn that returned counts
     assert svc.status.lifetime_failures == 0
 
 
 def test_requeue_status_sequence(make: MakeType):
-    svc = make(interval=0.2)
+    svc = make(Poller, interval=0.2)
     wait_until(lambda: svc.status.state is State.IDLE, message="idle")
     replies = iter([REQUEUE, "done"])
     svc.call(lambda: next(replies)).result(TIMEOUT)
@@ -2152,7 +2112,7 @@ def test_requeue_status_sequence(make: MakeType):
 
 
 def test_requeue_starts_the_failure_count_over(make: MakeType):
-    svc = make(backoff=0, max_failures=2, interval=0.01)
+    svc = make(Poller, backoff=0, max_failures=2, interval=0.01)
     replies = iter([ValueError(), REQUEUE, ValueError(), "done"])
 
     def task():
@@ -2167,7 +2127,7 @@ def test_requeue_starts_the_failure_count_over(make: MakeType):
 
 
 def test_requeue_clears_the_error(make: MakeType):
-    svc = make(backoff=0, interval=60)
+    svc = make(Poller, backoff=0, interval=60)
     flaky = Flaky(1, result=REQUEUE)
     svc.call(flaky)
     wait_until(lambda: svc.status.state is State.WAITING, message="waiting")
@@ -2177,19 +2137,8 @@ def test_requeue_clears_the_error(make: MakeType):
     assert status.lifetime_failures == 1
 
 
-def test_new_tasks_do_not_bring_a_requeued_task_forward(make: MakeType):
-    svc = make(interval=60)
-    calls = []
-    requeued = svc.call(lambda: calls.append(1) or REQUEUE)
-    wait_until(lambda: svc.status.state is State.WAITING, message="waiting")
-    for i in range(3):
-        assert svc.echo(i).result(TIMEOUT) == i
-    assert len(calls) == 1
-    assert not requeued.done()
-
-
 def test_scheduled_round_runs_requeued_tasks_before_new_ones(make: MakeType):
-    svc = make(interval=0.5)
+    svc = make(Poller, interval=0.5)
     order = []
     replies = iter([REQUEUE, "done"])
 
@@ -2215,7 +2164,7 @@ def test_scheduled_round_runs_requeued_tasks_before_new_ones(make: MakeType):
 def test_drain_gives_requeued_tasks_one_last_turn_at_once(
     make: MakeType, interval: float, reply
 ):
-    svc = make(interval=interval)
+    svc = make(Poller, interval=interval)
     replies = iter([REQUEUE, reply])
     future = svc.call(lambda: next(replies))
     wait_until(lambda: svc.status.state is State.WAITING, message="waiting")
@@ -2231,7 +2180,7 @@ def test_stop_while_a_task_that_requeues_is_running(
     make: MakeType, drain: bool, turns: int
 ):
     """A draining stop() mid-round still leaves the task its last round."""
-    svc = make(interval=60)
+    svc = make(Poller, interval=60)
     gate = Gate()
     calls = []
 
@@ -2253,7 +2202,7 @@ def test_stop_while_a_task_that_requeues_is_running(
 
 @pytest.mark.parametrize("how", ["stop_no_drain", "cancel"])
 def test_abort_cancels_requeued_tasks(make: MakeType, how: str):
-    svc = make(interval=60)
+    svc = make(Poller, interval=60)
     calls = []
     future = svc.call(lambda: calls.append(1) or REQUEUE)
     wait_until(lambda: svc.status.state is State.WAITING, message="waiting")
@@ -2264,7 +2213,7 @@ def test_abort_cancels_requeued_tasks(make: MakeType, how: str):
 
 
 def test_caller_can_cancel_a_requeued_task(make: MakeType):
-    svc = make(interval=0.5)
+    svc = make(Poller, interval=0.5)
     calls = []
     future = svc.call(lambda: calls.append(1) or REQUEUE)
     wait_until(lambda: svc.status.state is State.WAITING, message="waiting")
@@ -2308,7 +2257,7 @@ def test_cancel_directive_runs_done_callbacks(make: MakeType):
 
 
 def test_cancel_directive_is_neither_retried_nor_requeued(make: MakeType):
-    svc = make(interval=0.01)
+    svc = make()
     calls = []
     future = svc.call(lambda: calls.append(1) or CANCEL)
     assert concurrent.futures.wait([future], TIMEOUT).done
@@ -2319,7 +2268,7 @@ def test_cancel_directive_is_neither_retried_nor_requeued(make: MakeType):
 
 
 def test_cancel_directive_status_sequence(make: MakeType):
-    svc = make(interval=0.01)
+    svc = make()
     wait_until(lambda: svc.status.state is State.IDLE, message="idle")
     future = svc.call(lambda: CANCEL)
     assert concurrent.futures.wait([future], TIMEOUT).done
@@ -2368,7 +2317,7 @@ def test_cancel_directive_leaves_other_tasks_alone(make: MakeType):
 
 
 def test_cancel_directive_after_requeue(make: MakeType):
-    svc = make(interval=0.01)
+    svc = make(Poller, interval=0.01)
     replies = iter([REQUEUE, REQUEUE, CANCEL])
     calls = []
 
@@ -2384,7 +2333,7 @@ def test_cancel_directive_after_requeue(make: MakeType):
 
 
 def test_cancel_directive_in_the_final_round_of_a_drain(make: MakeType):
-    svc = make(interval=60)
+    svc = make(Poller, interval=60)
     replies = iter([REQUEUE, CANCEL])
     future = svc.call(lambda: next(replies))
     wait_until(lambda: svc.status.state is State.WAITING, message="waiting")
@@ -2794,41 +2743,8 @@ def test_unrecoverable_in_final_teardown_fails_the_service(
 # ---------------------------------------------------------------------------
 
 
-def run_turns(svc: Recorder, duration: float, turns: int = 3) -> list[float]:
-    """Run a task that takes `duration` `turns` times, and return its start times."""
-    starts = []
-
-    def task():
-        starts.append(time.monotonic())
-        time.sleep(duration)
-        return REQUEUE if len(starts) < turns else "done"
-
-    assert svc.call(task).result(TIMEOUT) == "done"
-    return starts
-
-
-def span_of_gaps(starts: list[float], at_least: float) -> float:
-    """Return the time from the first start to the last, after checking that no
-    gap between starts is shorter than `at_least`."""
-    gaps = [b - a for a, b in itertools.pairwise(starts)]
-    assert min(gaps) >= at_least - SLACK
-    return starts[-1] - starts[0]
-
-
-def test_interval_is_measured_from_requeue(make: MakeType):
-    """A requeued task waits `interval` after its turn ends."""
-    interval, duration, turns = 0.3, 0.2, 3
-
-    def measure() -> float:
-        starts = run_turns(make(interval=interval), duration, turns)
-        return span_of_gaps(starts, at_least=interval + duration)
-
-    gaps = turns - 1
-    fast_enough(measure, limit=gaps * (interval + duration + interval / 2))
-
-
 def test_zero_interval_does_not_starve_new_tasks(make: MakeType):
-    svc = make(interval=0)
+    svc = make(Poller, interval=0)
     calls = []
     spinning = svc.call(lambda: calls.append(1) or REQUEUE)
     wait_until(lambda: len(calls) >= 100, message="repeated turns")
@@ -2849,7 +2765,7 @@ def test_polling_service_api():
     }
     params = inspect.signature(PollingService.__init__).parameters
     base = inspect.signature(Service.__init__).parameters
-    assert list(params) == list(base)
+    assert set(params) == set(base) | {"interval"}
     assert params["interval"].default == 5.0
     assert params["daemon"].default is False
 
@@ -2977,11 +2893,13 @@ def test_stopping_between_polls(make: MakeType, drain: bool):
 def test_cancel_interrupts_poll(make: MakeType):
     started_polling = threading.Event()
 
-    def poll_hook():
-        started_polling.set()
-        svc.sleep(60)
+    class SlowPoller(Poller):
+        async def poll(self):
+            super().poll()
+            started_polling.set()
+            await asyncio.sleep(60)
 
-    svc = make(Poller, poll_hook=poll_hook)
+    svc = make(SlowPoller)
     future = svc.echo(1)
     assert started_polling.wait(TIMEOUT)
     svc.cancel()
@@ -3203,8 +3121,8 @@ def test_concurrent_submitters_then_cancel_resolves_every_future(
     accepted = []
     lock = threading.Lock()
 
-    def task():
-        svc.sleep(0.0005)
+    async def task():
+        await asyncio.sleep(0.0005)
 
     def submitter():
         while True:
@@ -3390,7 +3308,12 @@ def test_forgetting_stop_blocks_interpreter_exit():
 def test_daemon_service_does_not_block_interpreter_exit():
     result = run_python(
         """
-        svc = service.Service(daemon=True)
+        class Plain(service.Service):
+            @service.background
+            def warm_up(self):
+                pass
+
+        svc = Plain(daemon=True)
         svc.start()
         svc.warm_up().result()
         print("done")
@@ -3431,7 +3354,12 @@ def test_daemon_service_is_cut_off_at_exit_without_teardown():
 def test_with_block_lets_interpreter_exit():
     result = run_python(
         """
-        with service.Service() as svc:
+        class Plain(service.Service):
+            @service.background
+            def warm_up(self):
+                pass
+
+        with Plain() as svc:
             svc.warm_up().result()
         print(svc.status)
         """,
@@ -3453,7 +3381,7 @@ def test_exception_inside_with_block_still_exits():
 
 
 CHILD_PRELUDE = """
-import sys, time
+import asyncio, sys, time
 def say(*args):
     # One write per line, so lines from the worker and main don't interleave.
     sys.stdout.write(" ".join(map(str, args)) + "\\n")
@@ -3472,9 +3400,9 @@ class Svc(service.Service):
         say("teardown")
 
     @service.background
-    def coop(self, i, seconds):
+    async def coop(self, i, seconds):
         say("start", i)
-        self.sleep(seconds)  # cancel() can interrupt this
+        await asyncio.sleep(seconds)  # cancel() can interrupt this
         say("done", i)
 
     @service.background

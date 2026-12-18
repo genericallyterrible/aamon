@@ -20,8 +20,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum, StrEnum
 from queue import ShutDown
-from threading import TIMEOUT_MAX, RLock, Thread, current_thread
-from threading import Event as ThreadEvent
+from threading import RLock, Thread, current_thread
 from typing import Any, Concatenate, Final, Self, overload
 
 _logger = logging.getLogger(__name__)
@@ -45,8 +44,10 @@ class Directive(Enum):
 REQUEUE: Final = Directive.REQUEUE
 """Return from a task to give it another turn later.
 
-In a `Service` the task waits `Service.interval` seconds. In a `PollingService`
-it waits for the next tick.
+In a `Service` the task goes to the back of the queue and runs again from the
+top, at once: there is no delay, so a ``def`` task that always requeues keeps the
+service busy. To wait, make the task ``async def`` and ``await asyncio.sleep(...)``.
+In a `PollingService` the task waits for the next tick.
 
 Requeuing is not a failure: nothing is torn down, and the task's count of
 failed attempts starts over. A draining service gives every task one last turn
@@ -184,15 +185,6 @@ class Status:
         return text
 
 
-class ServiceCancelledException(BaseException):
-    """Raised inside a task to interrupt it after `Service.cancel`.
-
-    `Service.checkpoint` and `Service.sleep` raise it. It derives from
-    `BaseException`, so ``except Exception`` does not swallow it. Tasks that
-    catch it to clean up must re-raise it.
-    """
-
-
 class Unrecoverable(BaseException):
     """Mark an `Exception` as one that must not be retried.
 
@@ -259,8 +251,6 @@ class _Job:
     """Failed attempts since the task last ran cleanly."""
     final: bool = False
     """Whether the current turn refuses `REQUEUE`."""
-    due: float = 0.0
-    """When a requeued job may run again, as a `time.monotonic` value."""
     error: BaseException | None = None
     """The error of the last failed attempt."""
     started: bool = False
@@ -299,24 +289,20 @@ async def _capture(func: Callable[[], Awaitable[object]]) -> BaseException | Non
 
 
 def _collapse(error: BaseException) -> BaseException:
-    """Pick the control exception out of a group, as `asyncio.TaskGroup` raises.
+    """Pick `Unrecoverable` out of a group, as `asyncio.TaskGroup` raises.
 
     A group that holds anything that would crash the service is returned as is.
     """
-    if not isinstance(error, BaseExceptionGroup) or isinstance(error, Exception):
+    if not isinstance(error, BaseExceptionGroup):
         return error
-    handled = (Exception, Unrecoverable, ServiceCancelledException)
-    _, others = error.split(handled)
-    if others is not None:
+    leaf, rest = error.split(Unrecoverable)
+    if leaf is None:
         return error
-    for kind in (ServiceCancelledException, Unrecoverable):
-        found, _ = error.split(kind)
-        if found is not None:
-            leaf: BaseException = found
-            while isinstance(leaf, BaseExceptionGroup):
-                leaf = leaf.exceptions[0]
-            return leaf
-    return error
+    if rest is not None and rest.split(Exception)[1] is not None:
+        return error
+    while isinstance(leaf, BaseExceptionGroup):
+        leaf = leaf.exceptions[0]
+    return leaf
 
 
 class TaskFuture[R](Future[R]):
@@ -459,9 +445,10 @@ class Service:
     new attempts start in the meantime. Tasks that are already awaiting run to
     completion, and can still succeed, before `teardown` runs.
 
-    A task can also return `REQUEUE` to run again `interval` seconds later,
-    return `CANCEL` to be dropped, or raise `Unrecoverable` to fail without a
-    retry.
+    A task can also return `REQUEUE` to run again from the top, behind the tasks
+    already queued, return `CANCEL` to be dropped, or raise `Unrecoverable` to
+    fail without a retry. To wait, make the task ``async def`` and await
+    ``asyncio.sleep``: never block in a ``def`` task, which holds up everything.
 
     Parameters
     ----------
@@ -474,8 +461,6 @@ class Service:
         each further failure.
     max_backoff : float, default 30.0
         Upper limit on the wait, in seconds.
-    interval : float, default 0.5
-        Seconds that a task which returned `REQUEUE` waits.
     daemon : bool, default False
         Whether the service's thread is a daemon thread. A service that was not
         stopped keeps the interpreter alive unless this is true, and then it is
@@ -490,9 +475,8 @@ class Service:
     Raises
     ------
     ValueError
-        If `max_failures` is less than 1, `backoff` is negative or not
-        finite, or `max_backoff` or `interval` is outside 0 to
-        `threading.TIMEOUT_MAX`.
+        If `max_failures` is less than 1, or `backoff` or `max_backoff` is
+        negative or not finite.
 
     See Also
     --------
@@ -530,45 +514,44 @@ class Service:
         failure_behavior: FailureBehavior = FailureBehavior.STRICT,
         backoff: float = 0.5,
         max_backoff: float = 30.0,
-        interval: float = 0.5,
         daemon: bool = False,
     ):
         if max_failures < 1:
             raise ValueError("max_failures must be >= 1")
         if not math.isfinite(backoff) or backoff < 0:
             raise ValueError("backoff must be finite and >= 0")
-        if not 0 <= max_backoff <= TIMEOUT_MAX:
-            raise ValueError(f"max_backoff must be between 0 and {TIMEOUT_MAX}")
-        if not 0 <= interval <= TIMEOUT_MAX:
-            raise ValueError(f"interval must be between 0 and {TIMEOUT_MAX}")
+        if not math.isfinite(max_backoff) or max_backoff < 0:
+            raise ValueError("max_backoff must be finite and >= 0")
 
         self.max_failures = max_failures
         self.failure_behavior = FailureBehavior(failure_behavior)
         self.backoff = backoff
         self.max_backoff = max_backoff
-        self.interval = interval
         self.daemon = daemon
 
-        self._status_lock = RLock()
-        """Lock that keeps `_status` and its delivery in the same order."""
+        # Shared between threads, guarded by `_lock`.
+        self._lock = RLock()
+        """Guards `_mode`, `_inbox`, `_status`, `_started` and `_entered`. It also
+        keeps `_status` and its delivery in the same order, and makes `start`
+        and `__enter__` atomic. Reentrant, as they call each other."""
         self._status = Status(
             max_failures=self.max_failures,
             failure_behavior=self.failure_behavior,
         )
-
-        # Shared between threads.
-        self._lock = RLock()
-        """Makes checking `_mode` and adding to `_inbox` atomic."""
         self._mode = _Mode.RUN
         self._inbox: deque[_Job] = deque()
         """Newly queued jobs."""
-        self._cancelled = ThreadEvent()
-        """Set by `cancel`, to interrupt `sleep`."""
+        self._started = False
+        """Whether `start` has been called."""
+        self._entered = False
+        """Whether `__enter__` has been called."""
 
-        # asyncio
+        # The thread and its loop.
         self._loop = asyncio.new_event_loop()
         """The service's event loop. Callbacks queued before `start` wait for it."""
         weakref.finalize(self, self._loop.close)  # if the service never starts
+        self._worker = Thread(target=self._run, name=type(self).__name__, daemon=daemon)
+        """Thread that runs the event loop."""
         self._post(self._deliver, self._status)
 
         # Loop thread only.
@@ -577,7 +560,7 @@ class Service:
         self._ready: deque[_Job] = deque()
         """Jobs to start now, in order."""
         self._held: deque[_Job] = deque()
-        """Requeued jobs that are not due yet."""
+        """Requeued jobs that wait for the next tick. Only a `PollingService` has any."""
         self._running: dict[asyncio.Task[None], _Job] = {}
         """Attempts that have started and not finished."""
         self._preparing: asyncio.Task[BaseException | None] | None = None
@@ -590,23 +573,12 @@ class Service:
         """Whether to prepare again before starting a job."""
         self._is_set_up = False
         """Whether `setup` has run, successfully or not."""
-        self._tearing_down = False
-        """Whether `teardown` is running."""
         self._delivering = False
         """Whether `on_status` is running."""
         self._failed = False
         """Whether the service is to end ``FAILED``."""
         self._crash_error: BaseException | None = None
         """The latest error that crashed the service."""
-
-        self._start_lock = RLock()
-        """Makes `start` and `__enter__` atomic. Reentrant, as one calls the other."""
-        self._started = False
-        """Whether `start` has been called."""
-        self._entered = False
-        """Whether `__enter__` has been called."""
-        self._worker = Thread(target=self._run, name=type(self).__name__, daemon=daemon)
-        """Thread that runs the event loop."""
 
     # ---- override these ----
 
@@ -625,15 +597,15 @@ class Service:
     def teardown(self) -> Coroutine[Any, Any, None] | None:
         """Release whatever `setup` acquired. May be ``async def``.
 
-        Runs on the service's loop after a failure, once no task is still running, and
-        when the service stops, but only if `setup` has run. It must cope with a `setup` that
-        failed part way. The default does nothing.
+        Runs on the service's loop after a failure, once no task is still
+        running, and when the service stops, but only if `setup` has run. It
+        must cope with a `setup` that failed part way. The default does
+        nothing.
 
         Notes
         -----
         An `Exception` is logged and otherwise ignored. Any other
-        `BaseException` crashes and fails the service, even
-        during shutdown. `checkpoint` and `sleep` cannot be used here.
+        `BaseException` crashes and fails the service, even during shutdown.
         """
 
     def on_status(self, status: Status) -> None:
@@ -677,7 +649,7 @@ class Service:
         RuntimeError
             If the service was already started, or its thread can't start.
         """
-        with self._start_lock:
+        with self._lock:
             if self._started:
                 raise RuntimeError(f"{type(self).__name__} was already started")
             self._started = True
@@ -689,16 +661,6 @@ class Service:
                 self._cancel_queued()
                 self._loop.close()
                 raise
-
-    @background
-    def warm_up(self) -> None:
-        """Queue a task that does nothing, so that `setup` is guaranteed to run.
-
-        Returns
-        -------
-        concurrent.futures.Future
-            Resolves to None once this task has run.
-        """
 
     def stop(self, *, drain: bool = True) -> None:
         """Ask the service to stop, without waiting for it.
@@ -721,10 +683,9 @@ class Service:
     def cancel(self) -> None:
         """Stop without draining, and interrupt any running tasks.
 
-        This is ``stop(drain=False)``, but `checkpoint` and `sleep` in a
-        running task also raise `ServiceCancelledException`, and async tasks,
-        `setup` and `poll` are cancelled where they await, as by
-        `asyncio.Task.cancel`.
+        This is ``stop(drain=False)``, but async tasks, `setup` and `poll` are
+        also cancelled where they await, as by `asyncio.Task.cancel`. A ``def``
+        task cannot be interrupted, and runs to its end.
         """
         self._request(_Mode.CANCEL)
 
@@ -777,7 +738,7 @@ class Service:
             If the service was already entered, even if that block has ended,
             or a thread can't start.
         """
-        with self._start_lock:
+        with self._lock:
             if self._entered:
                 raise RuntimeError(
                     f"{type(self).__name__} was already used in a `with` block"
@@ -806,57 +767,12 @@ class Service:
             self.cancel()
             raise
 
-    # ---- for use inside tasks ----
-
-    def checkpoint(self) -> None:
-        """Mark a point where `cancel` can interrupt the running task.
-
-        Raises
-        ------
-        ServiceCancelledException
-            If `cancel` has been called.
-        RuntimeError
-            If called from outside the service's thread, or from `teardown`.
-
-        See Also
-        --------
-        sleep : A delay that `cancel` can interrupt.
-        """
-        self.sleep(0)
-
-    def sleep(self, seconds: float) -> None:
-        """Wait, unless `cancel` interrupts the wait.
-
-        This blocks every task. In an ``async def`` task, use
-        ``await asyncio.sleep(seconds)`` instead.
-
-        Parameters
-        ----------
-        seconds : float
-            How long to wait. ``math.inf`` waits until `cancel`.
-
-        Raises
-        ------
-        ServiceCancelledException
-            If `cancel` is called before or during the wait.
-        RuntimeError
-            If called from outside the service's thread, or from `teardown`.
-        """
-        if current_thread() is not self._worker or self._delivering:
-            raise RuntimeError(
-                "checkpoint() and sleep() can only be called from a @background task."
-            )
-        if self._tearing_down:
-            raise RuntimeError("checkpoint() and sleep() can't be used in teardown()")
-        if self._cancelled.wait(min(seconds, TIMEOUT_MAX)):  # longer waits overflow
-            raise ServiceCancelledException
-
     # ---- hooks for subclasses in this module ----
 
     def _hold(self, job: _Job) -> None:
-        """Set aside a job that returned `REQUEUE`."""
-        job.due = time.monotonic() + self.interval
-        self._held.append(job)
+        """Queue a job that returned `REQUEUE` behind the tasks already queued."""
+        with self._lock:
+            self._inbox.append(job)
 
     def _release(self, *, flush: bool) -> float | None:
         """Move the jobs that can run now into `_ready`.
@@ -872,12 +788,9 @@ class Service:
             Seconds until held jobs can next be released, or None if there are
             none.
         """
-        now = time.monotonic()
-        while self._held and (flush or self._held[0].due <= now):
-            self._ready.append(self._held.popleft())
         while self._inbox:
             self._ready.append(self._inbox.popleft())
-        return self._held[0].due - now if self._held else None
+        return None
 
     async def _refresh(self) -> None:
         """Fetch anything tasks need after `setup`. The default does nothing."""
@@ -909,6 +822,8 @@ class Service:
                 continue
 
             with self._lock:
+                if delay is None and self._inbox:
+                    continue  # queued just after the release looked, so due now
                 pending = bool(self._inbox or self._held)
                 if self._mode is not _Mode.RUN and not (pending or self._running):
                     self._mode = max(self._mode, _Mode.ABORT)  # refuse follow-ups
@@ -951,7 +866,6 @@ class Service:
             self._ready.appendleft(job)
             return
         try:
-            self.checkpoint()
             result = await _invoke(job.call)
         except asyncio.CancelledError:
             self._drop(job.future)
@@ -986,12 +900,7 @@ class Service:
 
     def _on_error(self, job: _Job, error: BaseException) -> None:
         """Deal with an attempt that raised."""
-        if isinstance(error, ServiceCancelledException):
-            self._request(_Mode.CANCEL)
-            self._drop(job.future)
-        elif isinstance(error, asyncio.CancelledError):
-            self._drop(job.future)
-        elif isinstance(error, Unrecoverable):
+        if isinstance(error, Unrecoverable):
             self._fail_job(job, _unwrap(error), retry=False)
         elif isinstance(error, Exception):
             _logger.error("task failed", exc_info=error)
@@ -1106,10 +1015,8 @@ class Service:
                 self._prepare_failures = 0
                 if not self._recovery:
                     self._update(consecutive_failures=0, error=None)
-        elif isinstance(error, ServiceCancelledException) or (
-            isinstance(error, asyncio.CancelledError) and self._cancelled.is_set()
-        ):
-            self._request(_Mode.CANCEL)
+        elif isinstance(error, asyncio.CancelledError) and self._mode is _Mode.CANCEL:
+            pass  # `cancel` interrupted it, and the scheduler drops what is queued
         elif isinstance(error, Exception):
             _logger.error("preparation failed", exc_info=error)
             self._prepare_failures += 1
@@ -1129,7 +1036,6 @@ class Service:
 
     async def _set_up_and_refresh(self) -> None:
         """Run `setup` if it has not run since the last teardown, then `_refresh`."""
-        self.checkpoint()
         if not self._is_set_up:
             self._is_set_up = True  # even if setup() fails part way
             await _invoke(self.setup)
@@ -1140,9 +1046,8 @@ class Service:
         self._stale = True
         if not self._is_set_up:
             return
-        self._is_set_up, self._tearing_down = False, True
+        self._is_set_up = False
         error = await _capture(lambda: _invoke(self.teardown))
-        self._tearing_down = False
         if isinstance(error, Exception):
             _logger.error("teardown failed", exc_info=error)
         elif isinstance(error, Unrecoverable):
@@ -1265,13 +1170,12 @@ class Service:
             self._mode = max(previous, mode)
             self._update(stopping=True)
             if previous < self._mode == _Mode.CANCEL:  # only once, to spare cleanup
-                self._cancelled.set()
                 self._post(self._cancel_running)
         self._post(self._wake.set)
 
     def _update(self, **changes: Any) -> None:
         """Apply `changes` to the status, and deliver it if it changed."""
-        with self._status_lock:
+        with self._lock:
             status = replace(self._status, **changes)
             if status == self._status:
                 return
@@ -1327,12 +1231,17 @@ class PollingService(Service):
     there is no polling. A failure in `poll` is handled like one in `setup`,
     and a task failure tears down, so `poll` runs again before the retry.
 
-    It takes the parameters of `Service`, with a longer default `interval`.
+    It takes the parameters of `Service`, and `interval`.
 
     Parameters
     ----------
     interval : float, default 5.0
         Seconds from one tick to the next.
+
+    Raises
+    ------
+    ValueError
+        If `interval` is negative or not finite, or as `Service` raises it.
 
     See Also
     --------
@@ -1362,14 +1271,16 @@ class PollingService(Service):
         interval: float = 5.0,
         daemon: bool = False,
     ):
+        if not math.isfinite(interval) or interval < 0:
+            raise ValueError("interval must be finite and >= 0")
         super().__init__(
             max_failures=max_failures,
             failure_behavior=failure_behavior,
             backoff=backoff,
             max_backoff=max_backoff,
-            interval=interval,
             daemon=daemon,
         )
+        self.interval = interval
         self._due = -math.inf
         """The `time.monotonic` value of the next tick."""
 
@@ -1379,8 +1290,7 @@ class PollingService(Service):
         Async tasks from earlier ticks may still be running, and can see the
         new state when they resume.
 
-        Runs on the service's loop, after `setup`. `checkpoint` and `sleep` work
-        here. The default does nothing.
+        Runs on the service's loop, after `setup`. The default does nothing.
 
         Raises
         ------

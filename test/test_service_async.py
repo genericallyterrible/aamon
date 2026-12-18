@@ -60,6 +60,10 @@ class EventedService(Service):
         return "ok"
 
     @background
+    def warm_up(self):
+        """Do nothing, so that `setup` is guaranteed to have run."""
+
+    @background
     def plain(self, value):
         self.events.append(f"plain {value}")
         return value
@@ -94,7 +98,7 @@ def test_tasks_overlap_and_share_one_thread():
 
 
 def test_slow_task_slips_past_later_rounds():
-    with EventedService(interval=0.01) as svc:
+    with EventedService() as svc:
         slow = svc.wait(0.3, "slow")
         time.sleep(0.05)
         assert svc.plain(1).result(TIMEOUT) == 1
@@ -178,7 +182,7 @@ def test_stop_waits_for_running_tasks(drain):
 
 
 def test_cancel_interrupts_async_setup():
-    class S(Service):
+    class S(EventedService):
         async def setup(self):
             await asyncio.sleep(60)
 
@@ -192,7 +196,7 @@ def test_cancel_interrupts_async_setup():
 
 
 def test_requeue_cancel_and_unrecoverable():
-    class S(Service):
+    class S(PollingService):
         turns = 0
 
         @background
@@ -293,19 +297,15 @@ def test_leftover_subtasks_are_cancelled_on_stop():
     assert seen == ["cancelled"]
 
 
-def test_cancel_before_the_event_loop_exists_is_not_lost():
+def test_cancel_just_before_a_task_is_created_is_not_lost():
     class S(Service):
         @background
         async def forever(self):
             await asyncio.sleep(60)
 
-        checks = 0
-
-        def checkpoint(self):
-            super().checkpoint()
-            self.checks += 1
-            if self.checks == 2:  # the check just before the task is created
-                self.cancel()
+        def _start(self, job):
+            self.cancel()  # lands just before the task is created
+            super()._start(job)
 
     svc = S()
     svc.start()
@@ -354,14 +354,10 @@ def test_wrong_arguments_fail_only_that_task():
         assert good.result(TIMEOUT) == 3
 
 
-@pytest.mark.parametrize("trigger", ["unrecoverable", "cancel"])
-def test_control_exceptions_from_a_task_group(trigger):
+def test_unrecoverable_from_a_task_group():
     class S(Service):
         async def child(self):
-            if trigger == "unrecoverable":
-                raise Unrecoverable(KeyError("no"))
-            self.cancel()
-            self.checkpoint()
+            raise Unrecoverable(KeyError("no"))
 
         @background
         async def group(self):
@@ -371,11 +367,8 @@ def test_control_exceptions_from_a_task_group(trigger):
     svc = S(failure_behavior=FailureBehavior.FORGIVING)
     svc.start()
     future = svc.group()
-    if trigger == "unrecoverable":
-        assert isinstance(future.exception(TIMEOUT), KeyError)
+    assert isinstance(future.exception(TIMEOUT), KeyError)
     finish(svc)
-    assert future.done()
-    assert future.cancelled() is (trigger == "cancel")
     assert svc.status.state is State.STOPPED
 
 
@@ -474,25 +467,6 @@ def test_def_tasks_never_overlap_and_keep_queue_order():
         for n in range(20):
             svc.work(n)
     assert seen == [(edge, n) for n in range(20) for edge in ("start", "end")]
-
-
-def test_each_requeued_task_waits_its_own_interval():
-    starts = {"a": [], "b": []}
-
-    class S(Service):
-        @background
-        def twice(self, name):
-            starts[name].append(time.monotonic())
-            return REQUEUE if len(starts[name]) == 1 else None
-
-    with S(interval=0.3) as svc:
-        a = svc.twice("a")
-        time.sleep(0.15)
-        b = svc.twice("b")
-        a.result(TIMEOUT)
-        b.result(TIMEOUT)
-    for first, second in starts.values():
-        assert second - first >= 0.28
 
 
 def test_polling_tasks_queued_together_share_one_poll():
