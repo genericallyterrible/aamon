@@ -12,6 +12,14 @@ dependencies = []
 license = "MIT"
 license-files = ["LICEN[CS]E*"]
 
+classifiers = [
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+]
+
+
 [project.urls]
 Homepage = "https://github.com/genericallyterrible/aamon"
 Issues = "https://github.com/genericallyterrible/aamon/issues"
