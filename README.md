@@ -3,7 +3,7 @@
 [![Python version](https://img.shields.io/pypi/pyversions/aamon)]((https://pypi.org/project/aamon/))
 [![PyPI version](https://img.shields.io/pypi/v/aamon)](https://pypi.org/project/aamon/)
 [![Tests](https://github.com/genericallyterrible/aamon/actions/workflows/ci.yml/badge.svg)](https://github.com/genericallyterrible/aamon/actions/workflows/ci.yml)
-<!-- [![Coverage](https://codecov.io/gh/genericallyterrible/aamon/branch/main/graph/badge.svg)](https://codecov.io/gh/genericallyterrible/aamon) -->
+[![Coverage](https://codecov.io/gh/genericallyterrible/aamon/branch/main/graph/badge.svg)](https://codecov.io/gh/genericallyterrible/aamon)
 [![License: MIT](https://img.shields.io/github/license/genericallyterrible/aamon)](https://github.com/genericallyterrible/aamon/blob/main/LICENSE)
 
 Aamon is a dependency-free Python library for classes that need a long-lived background worker with fault tolerance. Subclass `Service` and mark methods with `@background`. Calling a decorated method queues it to run on the service's own thread and returns a future to the caller right away. Usable in both sync and async contexts, a thread can wait on the futures with `.result()`, a coroutine can `await` it.
