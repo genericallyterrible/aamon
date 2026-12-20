@@ -659,3 +659,33 @@ def test_old_setup_failures_do_not_count_against_new_tasks():
     assert svc.work().result(TIMEOUT) == 3
     finish(svc)
     assert svc.status.state is not State.FAILED
+
+
+# ---------------------------------------------------------------------------
+# FailureBehavior.BREAKER
+# ---------------------------------------------------------------------------
+
+
+def test_breaker_gives_up_after_one_failure_until_a_task_succeeds(make: MakeType):
+    svc = make(backoff=0, max_failures=3, failure_behavior=FailureBehavior.BREAKER)
+    first, second, fine, recovered = Flaky(10), Flaky(10), Flaky(0), Flaky(1)
+    futures = [svc.call(f) for f in (first, second, fine, recovered)]
+    assert futures[0].exception(TIMEOUT) is first.errors[-1]
+    assert futures[1].exception(TIMEOUT) is second.errors[-1]  # not cancelled
+    assert futures[2].result(TIMEOUT) == "ok"
+    assert futures[3].result(TIMEOUT) == "ok"  # the success reset the breaker
+    assert (first.calls, second.calls, fine.calls, recovered.calls) == (3, 1, 1, 2)
+    assert svc.status.accepting  # the service carries on, as FORGIVING does
+    assert finish(svc).state is State.STOPPED
+
+
+def test_breaker_is_not_tripped_by_an_unrecoverable_error(make: MakeType):
+    svc = make(backoff=0, max_failures=3, failure_behavior=FailureBehavior.BREAKER)
+
+    def fatal():
+        raise Unrecoverable(ValueError("this task only"))
+
+    bad, flaky = svc.call(fatal), Flaky(2)
+    assert isinstance(bad.exception(TIMEOUT), ValueError)
+    assert svc.call(flaky).result(TIMEOUT) == "ok"
+    assert flaky.calls == 3  # it kept its full retry schedule

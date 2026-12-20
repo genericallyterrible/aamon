@@ -73,6 +73,13 @@ class FailureBehavior(StrEnum):
     ----------
     FORGIVING
         The service gives up on that task only, and carries on.
+    BREAKER
+        Like FORGIVING, and the service remembers: a dependency that failed a
+        task `max_failures` times is probably down for the next task too. Until
+        some task returns, every task that fails is given up on after one
+        attempt, so the queue drains quickly instead of each task spending
+        the whole retry schedule. A task that raises `Unrecoverable` does not
+        count, as that says nothing about the dependency.
     STRICT
         The service gives up: it cancels the queued tasks and ends ``FAILED``.
         `Service.join` does not raise for this, because the cause is the
@@ -80,6 +87,7 @@ class FailureBehavior(StrEnum):
     """
 
     FORGIVING = "forgiving"
+    BREAKER = "breaker"
     STRICT = "strict"
 
 
@@ -629,6 +637,8 @@ class Service:
         self._preparing: asyncio.Task[BaseException | None] | None = None
         """The `setup` and `poll` that are running."""
         self._recovery: _Recovery | None = None
+        self._tripped = False
+        """Whether a task used up its attempts, for `FailureBehavior.BREAKER`."""
         """Set after a failure, until the scheduler has dealt with it."""
         self._prepare_failures = 0
         """Failed preparations in a row."""
@@ -1002,6 +1012,7 @@ class Service:
     def _on_result(self, job: _Job, result: object) -> None:
         """Deal with an attempt that returned."""
         job.failures = 0
+        self._tripped = False
         directive = result if isinstance(result, Directive) else None
         changes: dict[str, object] = {
             "completed": self._status.completed + (1 if directive is None else 0)
@@ -1033,7 +1044,11 @@ class Service:
         """Count a failed attempt against `job`, and set it aside."""
         job.failures += 1
         job.error = error
-        recovery, can_retry = self._handle_failure(error, job.failures, retry=retry)
+        recovery, can_retry = self._handle_failure(
+            error, job.failures, retry=retry and not self._tripped
+        )
+        if retry and not can_retry and self.failure_behavior is FailureBehavior.BREAKER:
+            self._tripped = True  # `retry` was allowed, so the attempts ran out
         if can_retry and not self._aborting:
             recovery.retries.append(job)
         else:

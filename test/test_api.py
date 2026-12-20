@@ -44,7 +44,7 @@ def test_state_values():
 
 
 def test_failure_behavior_values():
-    assert [b.value for b in FailureBehavior] == ["forgiving", "strict"]
+    assert [b.value for b in FailureBehavior] == ["forgiving", "breaker", "strict"]
     assert str(FailureBehavior.FORGIVING) == "forgiving"
     assert FailureBehavior("strict") is FailureBehavior.STRICT
 
