@@ -100,13 +100,15 @@ def test_setup_failure_counts_as_an_attempt_and_tears_down(make: MakeType):
     assert svc.status.lifetime_failures == 1
 
 
-@pytest.mark.parametrize("behavior", list(FailureBehavior))
-def test_setup_failing_every_time_gives_up(make: MakeType, behavior):
+def test_setup_failing_every_time_fails_a_strict_service(make: MakeType):
     def setup_hook():
         raise ValueError("no connection")
 
     svc = make(
-        backoff=0, max_failures=2, failure_behavior=behavior, setup_hook=setup_hook
+        backoff=0,
+        max_failures=2,
+        failure_behavior=FailureBehavior.STRICT,
+        setup_hook=setup_hook,
     )
     future = svc.echo(1)
     error = join_failed(svc)  # no task is to blame, so `join` reports it
@@ -117,6 +119,35 @@ def test_setup_failing_every_time_gives_up(make: MakeType, behavior):
     with pytest.raises(ServiceError):
         svc.echo(2)
     wait_for_events(svc, ["setup", "teardown", "setup", "teardown"])
+
+
+@pytest.mark.parametrize(
+    "behavior", [FailureBehavior.FORGIVING, FailureBehavior.BREAKER]
+)
+def test_setup_failing_for_a_while_only_costs_the_waiting_tasks(
+    make: MakeType, behavior
+):
+    """A short outage while reconnecting must not end a long-lived service."""
+    setup = Flaky(2)
+    svc = make(backoff=0, max_failures=2, failure_behavior=behavior, setup_hook=setup)
+    assert svc.echo(1).exception(TIMEOUT) is setup.errors[-1]
+    assert svc.status.state is not State.FAILED
+    assert svc.echo(2).result(TIMEOUT) == 2  # setup works again
+    assert finish(svc).state is State.STOPPED  # and `join` has nothing to raise
+
+
+def test_breaker_gives_up_on_setup_after_one_failure_once_tripped(make: MakeType):
+    setup = Flaky(3)
+    svc = make(
+        backoff=0,
+        max_failures=2,
+        failure_behavior=FailureBehavior.BREAKER,
+        setup_hook=setup,
+    )
+    assert svc.echo(1).exception(TIMEOUT) is setup.errors[1]  # two attempts
+    assert svc.echo(2).exception(TIMEOUT) is setup.errors[2]  # just one
+    assert setup.calls == 3
+    assert svc.echo(3).result(TIMEOUT) == 3  # it recovered, and so reset
 
 
 def test_teardown_exception_is_logged_and_retry_continues(make: MakeType, caplog):

@@ -25,6 +25,7 @@ from harness import (
 from aamon.service import (
     CANCEL,
     REQUEUE,
+    FailureBehavior,
     PollingService,
     Service,
     State,
@@ -109,6 +110,14 @@ def test_new_task_after_the_deadline_polls_first(make: MakeType):
     assert len(polled) == 2
 
 
+def test_forgiving_polls_again_after_giving_up_on_a_round(make: MakeType):
+    poll = Flaky(2)
+    svc = make(Poller, backoff=0, max_failures=2, interval=0.01, poll_hook=poll)
+    assert svc.echo(1).exception(TIMEOUT) is poll.errors[-1]
+    assert svc.echo(2).result(TIMEOUT) == 2
+    assert poll.calls == 3
+
+
 def test_requeued_task_after_the_deadline_is_polled_for_at_once(make: MakeType):
     interval = 0.05
     svc = make(Poller, interval=interval)
@@ -155,9 +164,15 @@ def test_poll_failure_is_retried_after_a_fresh_setup(make: MakeType):
     assert svc.status.lifetime_failures == 1
 
 
-def test_poll_failing_every_time_gives_up(make: MakeType):
+def test_poll_failing_every_time_fails_a_strict_service(make: MakeType):
     poll = Flaky(10)
-    svc = make(Poller, backoff=0, max_failures=2, poll_hook=poll)
+    svc = make(
+        Poller,
+        backoff=0,
+        max_failures=2,
+        failure_behavior=FailureBehavior.STRICT,
+        poll_hook=poll,
+    )
     future = svc.echo(1)
     assert join_failed(svc) is poll.errors[-1]  # no task is to blame
     assert future.cancelled()

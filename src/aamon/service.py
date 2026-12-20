@@ -67,8 +67,9 @@ class FailureBehavior(StrEnum):
     """What a `Service` does when a task fails `max_failures` times.
 
     Either way, the task's future gets the last exception. A failure of `setup`
-    or `PollingService.poll` is not a task failure: after `max_failures` in a
-    row it always fails the service.
+    or `PollingService.poll` belongs to no task. After `max_failures` in a row,
+    every task then waiting gets the exception, and the behavior decides
+    whether the service gives up too.
 
     Attributes
     ----------
@@ -76,15 +77,16 @@ class FailureBehavior(StrEnum):
         The service gives up on that task only, and carries on.
     BREAKER
         Like FORGIVING, and the service remembers: a dependency that failed a
-        task `max_failures` times is probably down for the next task too. Until
-        some task returns, every task that fails is given up on after one
-        attempt, so the queue drains quickly instead of each task spending
-        the whole retry schedule. A task that raises `Unrecoverable` does not
-        count, as that says nothing about the dependency.
+        task, or `setup`, `max_failures` times is probably down for the next
+        one too. Until some task returns, every task that fails, and every
+        round of `setup`, is given up on after one attempt, so the queue drains
+        quickly instead of each task spending the whole retry schedule. A task
+        that raises `Unrecoverable` does not count, as that says nothing about
+        the dependency.
     STRICT
         The service gives up: it cancels the queued tasks and ends ``FAILED``.
-        `Service.join` does not raise for this, because the cause is the
-        task's error, and that is in its future.
+        `Service.join` raises `ServiceError` if `setup` or `poll` was the cause.
+        It does not if a task was, because that error is in the task's future.
     """
 
     FORGIVING = "forgiving"
@@ -539,10 +541,11 @@ class Service:
     Notes
     -----
     A failure in `setup` belongs to no single task: after `max_failures` in a
-    row, the service fails, and cancels the tasks that were waiting. `join`
-    then raises `ServiceError`. A failure in a task counts against that task
-    alone, and `failure_behavior` decides whether the whole service gives up.
-    The task's error goes to its future, never to `join`.
+    row, every task then waiting gets the exception, and the next task tries
+    `setup` again. With `FailureBehavior.STRICT` the service instead fails and
+    cancels them, and `join` raises `ServiceError`. A failure in a task counts
+    against that task alone, and `failure_behavior` decides whether the whole
+    service gives up. The task's error goes to its future, never to `join`.
 
     Examples
     --------
@@ -1162,10 +1165,23 @@ class Service:
         elif isinstance(error, Exception):
             _logger.error("preparation failed", exc_info=error)
             self._prepare_failures += 1
-            exhausted = self._prepare_failures >= self.max_failures
-            self._handle_failure(error, self._prepare_failures, retry=not exhausted)
-            if exhausted:  # no task is to blame: fail the service, cancel the queue
-                self._crash(error)
+            limit = 1 if self._tripped else self.max_failures
+            exhausted = self._prepare_failures >= limit
+            recovery, _ = self._handle_failure(
+                error,
+                self._prepare_failures,
+                retry=not exhausted,
+            )
+            if exhausted:  # no task is to blame
+                self._prepare_failures = 0
+                if self.failure_behavior is FailureBehavior.STRICT:
+                    self._crash(error)  # fail the service, and cancel the queue
+                else:
+                    self._tripped = self.failure_behavior is FailureBehavior.BREAKER
+                    while self._ready:  # they get the error; setup is tried again
+                        job = self._ready.popleft()
+                        job.error = error
+                        recovery.failed.append(job)
         else:
             if isinstance(error, Unrecoverable):
                 error = _unwrap(error)

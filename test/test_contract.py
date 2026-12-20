@@ -70,7 +70,10 @@ def test_exit_raises_service_error_when_setup_never_works():
         def send(self):
             pass
 
-    with pytest.raises(ServiceError) as info, NoConnection(max_failures=1) as svc:
+    with (
+        pytest.raises(ServiceError) as info,
+        NoConnection(max_failures=1, failure_behavior=FailureBehavior.STRICT) as svc,
+    ):
         svc.send()
         wait_until(lambda: svc.status.state.value == "failed", message="failed")
     assert isinstance(info.value.__cause__, OSError)
@@ -85,7 +88,10 @@ def test_exit_does_not_mask_the_blocks_own_exception():
         def send(self):
             pass
 
-    with pytest.raises(KeyError), NoConnection(max_failures=1) as svc:
+    with (
+        pytest.raises(KeyError),
+        NoConnection(max_failures=1, failure_behavior=FailureBehavior.STRICT) as svc,
+    ):
         svc.send()
         wait_until(lambda: svc.status.state.value == "failed", message="failed")
         raise KeyError
