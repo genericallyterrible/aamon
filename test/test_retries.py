@@ -25,6 +25,7 @@ from harness import (
     fast_enough,
     finish,
     fixed_clock,
+    flush,
     join_failed,
     wait_for_events,
     wait_until,
@@ -64,8 +65,12 @@ def test_gives_up_after_max_failures(make: MakeType):
     svc = make(backoff=0, max_failures=3, failure_behavior=FailureBehavior.STRICT)
     gate = Gate()
     flaky = Flaky(10)
+    busy = Gate()
+    svc.hold(busy)  # so that both are queued before the first attempt
+    busy.wait_started()
     failing = svc.call(flaky)
     queued = svc.echo("never")
+    busy.release.set()
     assert failing.exception(TIMEOUT) is flaky.errors[-1]  # the last error
     assert flaky.calls == 3
     assert svc.join(TIMEOUT)
@@ -271,13 +276,16 @@ def test_retry_at_while_backing_off(make: MakeType):
 
 
 def test_stop_with_drain_does_not_interrupt_backoff(make: MakeType):
-    svc = make(backoff=0.2, max_failures=3)
+    backoff = 1.0  # long enough to be seen, however busy the test thread is
+    svc = make(backoff=backoff, max_failures=3)
     flaky = Flaky(1)
     future = svc.call(flaky)
     wait_until(lambda: svc.status.state is State.BACKOFF, message="backoff")
     svc.stop()
     assert future.result(TIMEOUT) == "ok"
     assert flaky.calls == 2
+    # The retry came after the whole wait, not when stop was called.
+    assert flaky.call_times[1] - flaky.call_times[0] >= backoff - SLACK
     assert svc.join(TIMEOUT)
     assert svc.status.state is State.STOPPED
 
@@ -290,11 +298,9 @@ def test_abort_during_backoff_fails_future_with_last_error(make: MakeType, how: 
     flaky = Flaky(5)
     future = svc.call(flaky)
     wait_until(lambda: svc.status.state is State.BACKOFF, message="backoff")
-    start = time.monotonic()
     svc.stop(drain=False) if how == "stop_no_drain" else svc.cancel()
     assert future.exception(TIMEOUT) is flaky.errors[0]
-    assert svc.join(TIMEOUT)
-    assert time.monotonic() - start < 2  # did not sit out the backoff
+    assert svc.join(TIMEOUT)  # did not sit out the backoff of 10 seconds
     status = svc.status
     assert status.state is State.STOPPED
     assert status.error is flaky.errors[0]
@@ -471,8 +477,12 @@ def test_forgiving_does_not_wait_after_the_last_attempt(
             failure_behavior=FailureBehavior.FORGIVING,
         )
         flaky = Flaky(10)
+        busy = Gate()
+        svc.hold(busy)  # so that both are queued before the first attempt
+        busy.wait_started()
         failing = svc.call(flaky)
         following = svc.call(time.monotonic)
+        busy.release.set()
         assert failing.exception(TIMEOUT) is flaky.errors[-1]
         started = following.result(TIMEOUT)
         finish(svc)
@@ -564,13 +574,15 @@ def test_forgiving_still_crashes_on_base_exception(make: MakeType):
 
 
 def test_failure_lets_others_finish_before_teardown():
-    calls = []
+    calls: list[float] = []
+    gate = threading.Event()
     with EventedService() as svc:
-        other = svc.wait(0.2, "other")
+        other = svc.wait_for(gate, "other")  # runs until the test says so
         bad = svc.flaky(0.02, calls)
-        time.sleep(0.08)
-        assert svc.status.state is State.BACKOFF
+        wait_until(lambda: svc.status.state is State.BACKOFF, message="backoff")
         late = svc.wait(0, "late")
+        assert not other.done()  # recovery waits for it, however long it takes
+        gate.set()
         assert bad.result(TIMEOUT) == "ok"
         assert other.result(TIMEOUT) == "other"
         assert late.result(TIMEOUT) == "late"
@@ -582,28 +594,51 @@ def test_failure_lets_others_finish_before_teardown():
 
 
 def test_simultaneous_failures_share_one_teardown():
-    a, b = [], []
-    with EventedService() as svc:
+    a: list[float] = []
+    b: list[float] = []
+    busy = Gate()
+
+    class S(EventedService):
+        @background
+        def block(self):
+            busy.started.set()
+            assert busy.release.wait(TIMEOUT)
+
+    with S() as svc:
+        svc.block()  # so that both start in the same round
+        busy.wait_started()
         futures = [svc.flaky(0.02, a), svc.flaky(0.03, b)]
+        busy.release.set()
         assert [f.result(TIMEOUT) for f in futures] == ["ok", "ok"]
     assert svc.events.count("teardown") == 2  # one recovery, one on stop
     assert svc.status.lifetime_failures == 2
 
 
 def test_strict_give_up_lets_running_tasks_succeed():
+    gate = threading.Event()
     svc = EventedService(max_failures=1, failure_behavior=FailureBehavior.STRICT)
     svc.start()
-    running = svc.wait(0.2, "running")
-    bad = svc.flaky(0.01, [], failures=99)
+    try:
+        running = svc.wait_for(gate, "running")
+        wait_until(lambda: "start running" in svc.events, message="the running task")
+        bad = svc.flaky(0.01, [], failures=99)
+        with pytest.raises(ValueError):
+            bad.result(TIMEOUT)  # pyright: ignore[reportUnusedCoroutine]
+        assert not running.done()  # only the gate can end it
+    except BaseException:
+        svc.cancel()  # do not leave the thread running when the test failed
+        raise
+    finally:
+        gate.set()
     assert running.result(TIMEOUT) == "running"
-    with pytest.raises(ValueError):
-        bad.result(TIMEOUT)  # pyright: ignore[reportUnusedCoroutine]
     assert svc.join(TIMEOUT)
     assert svc.status.state is State.FAILED
 
 
 @pytest.mark.parametrize("yields", [0, 1, 2, 5])
 def test_nothing_starts_after_a_failure_until_teardown(yields):
+    gate = threading.Event()
+
     class S(EventedService):
         @background
         async def fail_after_yielding(self):
@@ -613,9 +648,15 @@ def test_nothing_starts_after_a_failure_until_teardown(yields):
             raise ValueError
 
     with S(max_failures=1, failure_behavior=FailureBehavior.FORGIVING) as svc:
-        svc.wait(0.05, "holds the round open")
-        svc.fail_after_yielding()
-        later = [svc.plain(n) for n in range(10)]
+        try:
+            svc.wait_for(gate, "holds the round open")
+            wait_until(lambda: "start holds the round open" in svc.events)
+            svc.fail_after_yielding()
+            later = [svc.plain(n) for n in range(10)]
+            wait_until(lambda: svc.status.lifetime_failures == 1, message="failure")
+            flush(svc)  # whatever would start now has started
+        finally:
+            gate.set()
         for future in later:
             future.result(TIMEOUT)
     events = svc.events
@@ -634,16 +675,16 @@ def test_abort_during_recovery_cancels_queued_tasks_at_once():
 
     svc = S()
     svc.start()
-    running = svc.until_released()
-    svc.flaky(0.01, [])
-    time.sleep(0.05)
-    queued = svc.plain(1)
-    svc.stop(drain=False)
     try:
-        wait_for = time.monotonic() + TIMEOUT
-        while not queued.cancelled():
-            assert time.monotonic() < wait_for, "queued task still pending"
-            time.sleep(0.01)
+        running = svc.until_released()
+        svc.flaky(0.01, [])
+        wait_until(lambda: svc.status.lifetime_failures == 1, message="the failure")
+        queued = svc.plain(1)
+        svc.stop(drain=False)
+        wait_until(queued.cancelled, message="the queued task to be cancelled")
+    except BaseException:
+        svc.cancel()  # do not leave the thread running when the test failed
+        raise
     finally:
         release.set()
     assert svc.join(TIMEOUT)
@@ -670,25 +711,34 @@ def test_failed_child_does_not_hang_an_awaiting_parent():
 
 
 def test_old_setup_failures_do_not_count_against_new_tasks():
+    second = threading.Event()
+    proceed = threading.Event()
+
     class S(Service):
         calls = 0
 
         def setup(self):
             self.calls += 1
-            if self.calls in (1, 2, 4):
+            if self.calls == 2:  # hold the second attempt, to cancel during it
+                second.set()
+                assert proceed.wait(TIMEOUT)
+            if self.calls <= 3:
                 raise OSError("blip")
 
         @background
         def work(self):
             return self.calls
 
-    svc = S(max_failures=3, backoff=0)
-    svc.start()
-    first = svc.work()
-    time.sleep(0.01)
-    first.cancel()
-    assert svc.work().result(TIMEOUT) == 3
-    finish(svc)
+    with S(max_failures=3, backoff=0) as svc:
+        try:
+            first = svc.work()
+            assert second.wait(TIMEOUT)  # failed once, and is about to again
+            first.cancel()
+        finally:
+            proceed.set()
+        wait_until(lambda: svc.status.state is State.IDLE, message="first dropped")
+        # Two failures of the old task plus one of this one would be the third.
+        assert svc.work().result(TIMEOUT) == 4
     assert svc.status.state is not State.FAILED
 
 

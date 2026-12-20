@@ -17,6 +17,7 @@ from harness import (
     MakeType,
     Poller,
     check_history,
+    fake_clock,
     finish,
     join_failed,
     wait_until,
@@ -121,8 +122,11 @@ def test_requeue_clears_the_error(make: MakeType):
     assert status.lifetime_failures == 1
 
 
-def test_scheduled_round_runs_requeued_tasks_before_new_ones(make: MakeType):
-    svc = make(Poller, interval=0.5)
+def test_scheduled_round_runs_requeued_tasks_before_new_ones(
+    make: MakeType, monkeypatch: pytest.MonkeyPatch
+):
+    clock = fake_clock(monkeypatch)
+    svc = make(Poller, interval=60)
     order = []
     replies = iter([REQUEUE, "done"])
 
@@ -136,7 +140,7 @@ def test_scheduled_round_runs_requeued_tasks_before_new_ones(make: MakeType):
     svc.hold(gate)
     gate.wait_started()
     new = svc.call(order.append, "new")
-    time.sleep(0.6)  # the scheduled round is now overdue
+    clock.advance(61)  # the scheduled round is now overdue
     gate.release.set()
     first.result(TIMEOUT)
     new.result(TIMEOUT)
@@ -196,12 +200,17 @@ def test_abort_cancels_requeued_tasks(make: MakeType, how: str):
     assert len(calls) == 1
 
 
-def test_caller_can_cancel_a_requeued_task(make: MakeType):
-    svc = make(Poller, interval=0.5)
+def test_caller_can_cancel_a_requeued_task(
+    make: MakeType, monkeypatch: pytest.MonkeyPatch
+):
+    clock = fake_clock(monkeypatch)
+    svc = make(Poller, interval=60)  # no tick comes before the test says so
     calls = []
     future = svc.call(lambda: calls.append(1) or REQUEUE)
     wait_until(lambda: svc.status.state is State.WAITING, message="waiting")
     assert future.cancel()
+    clock.advance(61)  # the round that would run it again is due
+    assert svc.echo("next").result(TIMEOUT) == "next"  # and this makes it happen
     wait_until(lambda: svc.status.state is State.IDLE, message="idle")
     assert len(calls) == 1
 

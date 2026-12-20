@@ -16,6 +16,7 @@ from harness import (
     MakeType,
     Poller,
     assert_join_error,
+    fake_clock,
     finish,
     join_failed,
     wait_for_events,
@@ -81,7 +82,7 @@ def test_no_polling_without_tasks(make: MakeType):
 
 
 def test_new_tasks_share_the_latest_poll(make: MakeType):
-    svc = make(Poller, interval=0.05)
+    svc = make(Poller, interval=60)  # so that no pause can make the poll too old
     gate = Gate()
     svc.hold(gate)
     gate.wait_started()
@@ -99,13 +100,16 @@ def test_new_task_runs_at_once_on_the_old_poll(make: MakeType):
     assert polled == [seen]
 
 
-def test_new_task_after_the_deadline_polls_first(make: MakeType):
+def test_new_task_after_the_deadline_polls_first(
+    make: MakeType, monkeypatch: pytest.MonkeyPatch
+):
     """Idle time must not make the state older than `interval`."""
-    interval = 0.05
+    clock = fake_clock(monkeypatch)
+    interval = 60
     polled = []
     svc = make(Poller, interval=interval, poll_hook=lambda: polled.append(1))
     svc.echo(1).result(TIMEOUT)
-    time.sleep(3 * interval)  # no task is held, so nothing ticked meanwhile
+    clock.advance(3 * interval)  # no task is held, so nothing ticked meanwhile
     svc.echo(2).result(TIMEOUT)
     assert len(polled) == 2
 
@@ -118,15 +122,18 @@ def test_forgiving_polls_again_after_giving_up_on_a_round(make: MakeType):
     assert poll.calls == 3
 
 
-def test_requeued_task_after_the_deadline_is_polled_for_at_once(make: MakeType):
-    interval = 0.05
+def test_requeued_task_after_the_deadline_is_polled_for_at_once(
+    make: MakeType, monkeypatch: pytest.MonkeyPatch
+):
+    clock = fake_clock(monkeypatch)
+    interval = 60
     svc = make(Poller, interval=interval)
     runs = []
 
     def task():
         runs.append(1)
         if len(runs) == 1:
-            time.sleep(2 * interval)  # the next tick is now overdue
+            clock.advance(2 * interval)  # the next tick is now overdue
             return REQUEUE
         return "done"
 
@@ -253,14 +260,14 @@ def test_polling_new_tasks_share_the_latest_poll():
     class S(PollingService):
         polls = 0
 
-        def poll(self):
+        def poll(self) -> None:
             self.polls += 1
 
         @background
-        def seen(self):
+        def seen(self) -> int:
             return self.polls
 
-    with S(interval=0.1) as svc:
+    with S(interval=60) as svc:  # so that no pause can make the poll too old
         svc.seen().result(TIMEOUT)
         futures = [svc.seen() for _ in range(5)]
         assert [f.result(TIMEOUT) for f in futures] == [1] * 5

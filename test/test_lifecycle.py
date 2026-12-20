@@ -17,8 +17,10 @@ from harness import (
     Poller,
     Recorder,
     finish,
+    flush,
     started,
     wait_for_events,
+    wait_until,
 )
 
 from aamon.service import (
@@ -455,9 +457,7 @@ def test_join_timeout_returns_false_while_task_runs(make: MakeType):
     svc.hold(gate)
     gate.wait_started()
     svc.stop()
-    start = time.monotonic()
-    assert svc.join(0.05) is False
-    assert time.monotonic() - start < TIMEOUT / 2  # not until the task is done
+    assert svc.join(0.05) is False  # not until the task is done
     gate.release.set()
     assert svc.join(TIMEOUT) is True
 
@@ -469,12 +469,18 @@ def test_join_before_stop_times_out(make: MakeType):
 
 @pytest.mark.parametrize("drain", [True, False])
 def test_stop_waits_for_running_tasks(drain):
-    svc = EventedService()
-    svc.start()
-    future = svc.wait(0.1, "a")
-    time.sleep(0.03)
-    finish(svc, drain=drain)
-    assert future.result(0) == "a"
+    gate = threading.Event()
+    with EventedService() as svc:
+        future = svc.wait_for(gate, "a")
+        wait_until(lambda: "start a" in svc.events, message="the task")
+        try:
+            svc.stop(drain=drain)
+            wait_until(lambda: svc.status.stopping, message="stopping")
+            assert not future.done()  # held by the gate, so only stop could end it
+        finally:
+            gate.set()
+        assert svc.join(TIMEOUT)
+        assert future.result(0) == "a"
 
 
 def test_leftover_subtasks_are_cancelled_on_stop():
@@ -497,10 +503,12 @@ def test_leftover_subtasks_are_cancelled_on_stop():
     assert seen == ["cancelled"]
 
 
-@pytest.mark.parametrize("again", ["cancel", "stop"])
-def test_stopping_again_does_not_interrupt_async_cleanup(again):
-    cleaned = []
+@pytest.mark.parametrize("stop_method", ["cancel", "stop"])
+def test_stopping_again_does_not_interrupt_async_cleanup(stop_method: str):
+    cleaned: list[bool] = []
     started = threading.Event()
+    cleaning = threading.Event()
+    finish_cleaning = threading.Event()
 
     class S(Service):
         @background
@@ -509,16 +517,23 @@ def test_stopping_again_does_not_interrupt_async_cleanup(again):
                 started.set()
                 await asyncio.sleep(60)
             finally:
-                await asyncio.sleep(0.1)
+                cleaning.set()
+                while not finish_cleaning.is_set():
+                    await asyncio.sleep(0.001)
                 cleaned.append(True)
 
     svc = S()
     svc.start()
-    svc.hold()
-    assert started.wait(TIMEOUT)
-    svc.cancel()
-    time.sleep(0.02)
-    getattr(svc, again)()
+    try:
+        svc.hold()
+        assert started.wait(TIMEOUT)
+        svc.cancel()
+        assert cleaning.wait(TIMEOUT)  # the cleanup is under way
+        getattr(svc, stop_method)()
+        flush(svc)  # an interruption, if there were one, has happened by now
+    finally:
+        finish_cleaning.set()
+        svc.cancel()
     assert svc.join(TIMEOUT)
     assert cleaned == [True]
 
@@ -532,17 +547,15 @@ def test_cancel_interrupts_an_awaiting_task_promptly(make: MakeType):
     svc = make()
     started = threading.Event()
 
-    async def task():
+    async def task() -> None:
         started.set()
         await asyncio.sleep(60)
 
     future = svc.call(task)
     assert started.wait(TIMEOUT)
-    start = time.monotonic()
     svc.cancel()
     with pytest.raises(CancelledError):
         future.result(TIMEOUT)  # pyright: ignore[reportUnusedCoroutine]
-    assert time.monotonic() - start < TIMEOUT / 2  # not the 60s
     assert svc.join(TIMEOUT)
 
 
@@ -664,8 +677,13 @@ def test_cancel_interrupts_awaits():
     svc = EventedService()
     svc.start()
     futures = [svc.wait(60, n) for n in range(3)]
-    time.sleep(0.05)
-    svc.cancel()
+    try:
+        wait_until(
+            lambda: sum(e.startswith("start") for e in svc.events) == 3,
+            message="all three tasks to start",
+        )
+    finally:
+        svc.cancel()
     assert svc.join(TIMEOUT)
     assert all(f.cancelled() for f in futures)
     assert svc.events[-1] == "teardown"
@@ -673,15 +691,20 @@ def test_cancel_interrupts_awaits():
 
 
 def test_cancel_interrupts_async_setup():
+    entered = threading.Event()
+
     class S(EventedService):
         async def setup(self):
+            entered.set()
             await asyncio.sleep(60)
 
     svc = S()
     svc.start()
     future = svc.warm_up()
-    time.sleep(0.05)
-    svc.cancel()
+    try:
+        assert entered.wait(TIMEOUT)
+    finally:
+        svc.cancel()
     assert svc.join(TIMEOUT)
     assert future.cancelled()
 

@@ -63,10 +63,51 @@ Clocks and timers can be a little coarse, and one can run slightly early."""
 
 def fixed_clock(monkeypatch: pytest.MonkeyPatch, now: float = 1000.0) -> float:
     """Freeze the clock that `service` reads, so times can be compared exactly."""
-    monkeypatch.setattr(
-        service_module, "time", types.SimpleNamespace(monotonic=lambda: now)
-    )
+    fake_clock(monkeypatch, now)
     return now
+
+
+class Clock:
+    """A clock for `service` that only moves when the test says so.
+
+    It replaces what `service` reads, not what asyncio uses to wake up, so use
+    it where only the service's own decision depends on the time (is a tick
+    overdue?) and no real wait is involved.
+    """
+
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def fake_clock(monkeypatch: pytest.MonkeyPatch, now: float = 1000.0) -> Clock:
+    """Make `service` read a `Clock` that the test moves with `advance`."""
+    clock = Clock(now)
+    monkeypatch.setattr(
+        service_module, "time", types.SimpleNamespace(monotonic=clock.monotonic)
+    )
+    return clock
+
+
+def flush(svc: Service, turns: int = 3) -> None:
+    """Wait until the worker's loop has handled everything posted before this
+    call, and run for `turns` more turns of the loop. So what a call just
+    asked for has happened, or never will."""
+    done = threading.Event()
+
+    def hop(left: int) -> None:
+        if left:
+            asyncio.get_running_loop().call_soon(hop, left - 1)
+        else:
+            done.set()
+
+    svc._post(hop, turns)  # pyright: ignore[reportPrivateUsage]
+    assert done.wait(TIMEOUT), "the loop did not respond"
 
 
 def fast_enough(measure: Callable[[], float], limit: float, attempts: int = 3) -> float:
@@ -343,6 +384,15 @@ class EventedService(Service):
     async def wait[T](self, seconds: float, name: T) -> T:
         self.events.append(f"start {name}")
         await asyncio.sleep(seconds)
+        self.events.append(f"end {name}")
+        return name
+
+    @background
+    async def wait_for[T](self, gate: threading.Event, name: T) -> T:
+        """Like `wait`, but until `gate` is set, so a test needs no timing."""
+        self.events.append(f"start {name}")
+        while not gate.is_set():
+            await asyncio.sleep(0.001)
         self.events.append(f"end {name}")
         return name
 

@@ -153,34 +153,51 @@ def test_status_snapshot_does_not_change(make: MakeType):
 
 
 def test_tasks_overlap_and_share_one_thread():
-    threads = set()
+    count = 500
+    threads: set[threading.Thread] = set()
+    gave_up: list[bool] = []
 
     class S(Service):
         total = 0
+        arrived = 0
+
+        async def setup(self):
+            self.everyone = asyncio.Event()
 
         @background
         async def add(self):
             threads.add(threading.current_thread())
-            await asyncio.sleep(0.2)
-            self.total += 1  # no lock needed
+            self.arrived += 1  # no lock needed
+            if self.arrived == count:
+                self.everyone.set()
+            # Nobody goes on until all are under way, which tasks that run
+            # one after the other never reach.
+            try:
+                await asyncio.wait_for(self.everyone.wait(), TIMEOUT)
+            except TimeoutError:
+                gave_up.append(True)
+            self.total += 1
 
-    start = time.monotonic()
     with S() as svc:
-        for _ in range(500):
+        for _ in range(count):
             svc.add()
-    assert time.monotonic() - start < 2
-    assert svc.total == 500
+    assert not gave_up, "the tasks did not overlap"
+    assert svc.total == count
     assert len(threads) == 1
-    assert svc.status.completed == 500
+    assert svc.status.completed == count
 
 
 def test_slow_task_slips_past_later_rounds():
+    gate = threading.Event()
     with EventedService() as svc:
-        slow = svc.wait(0.3, "slow")
-        time.sleep(0.05)
-        assert svc.plain(1).result(TIMEOUT) == 1
-        assert svc.wait(0.01, "fast").result(TIMEOUT) == "fast"
-        assert not slow.done()
+        try:
+            slow = svc.wait_for(gate, "slow")
+            wait_until(lambda: "start slow" in svc.events, message="the slow task")
+            assert svc.plain(1).result(TIMEOUT) == 1
+            assert svc.wait(0.01, "fast").result(TIMEOUT) == "fast"
+            assert not slow.done()
+        finally:
+            gate.set()
         assert slow.result(TIMEOUT) == "slow"
 
 
