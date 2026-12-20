@@ -103,3 +103,26 @@ def test_a_service_that_never_starts_has_no_event_loop():
     assert svc._loop is None
     svc.stop()  # callbacks queued before start are held, and harmless
     assert svc._loop is None
+
+
+def test_start_reports_a_failure_to_make_the_event_loop(monkeypatch):
+    """It reaches the caller, and the service can be started again."""
+    svc = Mailer()
+
+    def refuse():
+        raise OSError(24, "Too many open files")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "new_event_loop", refuse)
+        with pytest.raises(OSError, match="Too many open files"):
+            svc.start()
+
+    with pytest.raises(RuntimeError, match="was already started"):
+        svc.start()
+
+
+def test_the_event_loop_is_closed_when_the_service_ends():
+    with Mailer() as svc:
+        loop = svc._loop
+        assert loop is not None and not loop.is_closed()
+    assert loop.is_closed()

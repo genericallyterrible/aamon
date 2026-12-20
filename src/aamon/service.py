@@ -617,10 +617,10 @@ class Service:
         self._entered = False
         """Whether `__enter__` has been called."""
 
-        # The thread and its loop. The loop is made on the thread, so a service
-        # that never starts has none.
+        # The thread and its loop. `start` makes the loop, so a service that
+        # never starts has none.
         self._loop: asyncio.AbstractEventLoop | None = None
-        """The service's event loop, once the thread has made it."""
+        """The service's event loop, once `start` has made it."""
         self._early: list[tuple[Callable[..., object], tuple[object, ...]]] = []
         """What `_post` was asked to run before there was a loop, in order."""
         self._worker = Thread(target=self._run, name=type(self).__name__, daemon=daemon)
@@ -746,17 +746,26 @@ class Service:
         ------
         RuntimeError
             If the service was already started, or its thread can't start.
+        OSError
+            If the event loop can't be made, for example when the process is
+            out of file descriptors.
         """
         with self._lock:
             if self._started:
                 raise RuntimeError(f"{type(self).__name__} was already started")
             self._started = True
             try:
+                self._loop = asyncio.new_event_loop()
+                for callback, args in self._early:
+                    self._loop.call_soon(callback, *args)
+                self._early.clear()
                 self._worker.start()
             except BaseException as e:
                 self._request(_Mode.CANCEL)  # so that later calls raise ServiceError
                 self._update(state=State.FAILED, error=e)
                 self._cancel_queued()
+                if self._loop:
+                    self._loop.close()
                 raise
 
     def stop(self, *, drain: bool = True) -> None:
@@ -1241,15 +1250,13 @@ class Service:
 
         The error that crashed the service, if any, is raised by `join`.
         """
+        made = self._loop
+        if made is None:  # `start` makes it before it starts this thread
+            raise RuntimeError("the service has no event loop")
         # The runner also cleans up: leftover asyncio tasks, async generators,
-        # and the default executor.
-        with asyncio.Runner() as runner:
+        # and the default executor, and it closes the loop.
+        with asyncio.Runner(loop_factory=lambda: made) as runner:
             loop = runner.get_loop()
-            with self._lock:
-                for callback, args in self._early:
-                    loop.call_soon(callback, *args)
-                self._early.clear()
-                self._loop = loop
             main = loop.create_task(self._main())
             while not main.done():
                 try:
