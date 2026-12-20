@@ -240,7 +240,7 @@ class Unrecoverable(BaseException):
     CANCEL : Drop a task without an error.
     """
 
-    def __init__(self, error: Exception):
+    def __init__(self, error: Exception) -> None:
         if not isinstance(error, Exception):
             raise TypeError("Unrecoverable must wrap an Exception")
         super().__init__(error)
