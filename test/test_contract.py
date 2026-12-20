@@ -89,6 +89,15 @@ def test_exit_does_not_mask_the_blocks_own_exception():
         raise KeyError
 
 
+def test_forgetting_super_init_is_reported_at_construction():
+    class Forgetful(Service):
+        def __init__(self):
+            self.x = 1
+
+    with pytest.raises(TypeError, match=r"Forgetful.__init__ must call super"):
+        Forgetful()
+
+
 def test_a_service_that_never_starts_has_no_event_loop():
     svc = Service()
     assert svc._loop is None

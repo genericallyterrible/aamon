@@ -519,6 +519,8 @@ class Service:
     ValueError
         If `max_failures` is less than 1, or `backoff` or `max_backoff` is
         negative or not finite.
+    TypeError
+        If a subclass's ``__init__`` does not call ``super().__init__()``.
 
     See Also
     --------
@@ -549,6 +551,22 @@ class Service:
     >>> with Mailer() as mailer:
     ...     mailer.send("hello").result()
     """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        init = cls.__dict__.get("__init__")
+        if init is None:
+            return
+
+        @functools.wraps(init)
+        def checked(self: Service, *args: Any, **kw: Any) -> None:
+            init(self, *args, **kw)
+            if "_lock" not in vars(self):
+                raise TypeError(
+                    f"{type(self).__name__}.__init__ must call super().__init__()"
+                )
+
+        cls.__init__ = checked  # type: ignore[method-assign]
 
     def __init__(
         self,
