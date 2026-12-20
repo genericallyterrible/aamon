@@ -1373,12 +1373,14 @@ class PollingService(Service):
     each task return `REQUEUE` until the state says it is done.
 
     A task that returns `REQUEUE` waits for the next tick, at most one every
-    `interval` seconds. Each tick polls, then starts the requeued tasks. A new
-    task does not wait for a tick: it starts at once on the latest state, which
-    may be up to `interval` old. The first task, and the first after a
-    failure, start after a poll. With no tasks, there is no polling. A failure
-    in `poll` is handled like one in `setup`, and a task failure tears down, so
-    `poll` runs again before the retry.
+    `interval` seconds. Each tick polls, then starts the requeued tasks.
+
+    A new task does not wait for a tick: it starts at once on the latest state,
+    if that is no more than `interval` old, and otherwise after a poll. The
+    first task, and the first after a failure, also start after a poll.
+
+    With no tasks, there is no polling. A failure in `poll` is handled like one
+    in `setup`. A task failure tears down, so`poll` runs again before the retry.
 
     It takes the parameters of `Service`, and `interval`.
 
@@ -1462,14 +1464,16 @@ class PollingService(Service):
 
     def _release(self, *, flush: bool) -> float | None:
         delay = None
+        now = time.monotonic()
         if self._held:
-            now = time.monotonic()
             if flush or now >= self._due:
                 self._ready.extend(self._held)
                 self._held.clear()
                 self._stale = True  # poll before these start
             else:
                 delay = self._due - now
+        if self._inbox and now >= self._due:
+            self._stale = True  # the state is older than `interval`
         self._ready.extend(self._inbox)  # new tasks don't wait for a tick
         self._inbox.clear()
         return delay

@@ -304,7 +304,7 @@ print([state.value for state in watched.seen])
 
 ### Sharing one read between tasks
 
-When many tasks need the same expensive read, such as listing every job on a server, use `PollingService`. It runs `poll` on a shared tick, and tasks return `REQUEUE` until the state that `poll` stored says they are done. A requeued task waits for the next tick. A new task does not: it starts at once on the latest state, which may be up to `interval` old.
+When many tasks need the same expensive read, such as listing every job on a server, use `PollingService`. It runs `poll` on a shared tick, and tasks return `REQUEUE` until the state that `poll` stored says they are done. A requeued task waits for the next tick. A new task does not: it starts at once on the latest state, if that is no more than `interval` old, and otherwise after a poll.
 
 ```python
 from aamon import REQUEUE, Directive, PollingService, background

@@ -98,6 +98,17 @@ def test_new_task_runs_at_once_on_the_old_poll(make: MakeType):
     assert polled == [seen]
 
 
+def test_new_task_after_the_deadline_polls_first(make: MakeType):
+    """Idle time must not make the state older than `interval`."""
+    interval = 0.05
+    polled = []
+    svc = make(Poller, interval=interval, poll_hook=lambda: polled.append(1))
+    svc.echo(1).result(TIMEOUT)
+    time.sleep(3 * interval)  # no task is held, so nothing ticked meanwhile
+    svc.echo(2).result(TIMEOUT)
+    assert len(polled) == 2
+
+
 def test_requeued_task_after_the_deadline_is_polled_for_at_once(make: MakeType):
     interval = 0.05
     svc = make(Poller, interval=interval)
