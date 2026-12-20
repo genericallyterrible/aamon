@@ -18,6 +18,7 @@ from harness import (
     Poller,
     check_history,
     finish,
+    join_failed,
     wait_until,
 )
 
@@ -384,7 +385,7 @@ def test_cancel_directive_is_not_a_failure_for_either_behavior(
 
 
 def test_base_exception_in_done_callback_of_a_cancelled_task_crashes_with_that_error(
-    make: MakeType, thread_exceptions
+    make: MakeType,
 ):
     """The callback's error is what the crash reports, and the tasks still
     queued are cancelled."""
@@ -399,16 +400,15 @@ def test_base_exception_in_done_callback_of_a_cancelled_task_crashes_with_that_e
     queued = svc.echo(1)
     future.add_done_callback(callback)
     gate.release.set()
-    assert svc.join(TIMEOUT)
+    assert join_failed(svc) is error
     assert future.cancelled()
     assert queued.cancelled()
     assert svc.status.state is State.FAILED
     assert svc.status.error is error
-    assert [a.exc_value for a in thread_exceptions] == [error]
 
 
 def test_unrecoverable_in_done_callback_of_a_cancelled_task_fails_the_service(
-    make: MakeType, thread_exceptions
+    make: MakeType,
 ):
     svc = make()
     gate = Gate()
@@ -421,9 +421,8 @@ def test_unrecoverable_in_done_callback_of_a_cancelled_task_fails_the_service(
     queued = svc.echo(1)
     future.add_done_callback(callback)
     gate.release.set()
-    assert svc.join(TIMEOUT)
+    assert join_failed(svc) is error
     assert future.cancelled()
     assert queued.cancelled()
     assert svc.status.state is State.FAILED
     assert svc.status.error is error
-    assert [a.exc_value for a in thread_exceptions] == [error]

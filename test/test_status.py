@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import queue
 
 from harness import (
     TIMEOUT,
@@ -16,6 +15,7 @@ from harness import (
 
 import aamon.service as service_module
 from aamon.service import (
+    ServiceError,
     State,
     Status,
 )
@@ -119,7 +119,7 @@ def test_on_status_after_stop_cannot_queue_and_is_logged(make: MakeType, caplog)
         if status.stopping:
             try:
                 holder["svc"].echo(1)
-            except queue.ShutDown as e:
+            except ServiceError as e:
                 errors.append(e)
 
     svc = make(status_hook=status_hook)

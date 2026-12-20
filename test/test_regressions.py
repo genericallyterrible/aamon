@@ -21,7 +21,7 @@ from harness import (
     Recorder,
     check_history,
     fast_enough,
-    finish,
+    join_failed,
     wait_until,
 )
 
@@ -97,9 +97,7 @@ def test_teardown_longer_than_backoff_retries_as_soon_as_it_ends(make: MakeType)
     fast_enough(measure, limit=backoff / 2)
 
 
-def test_base_exception_in_final_teardown_is_reported(
-    make: MakeType, thread_exceptions
-):
+def test_base_exception_in_final_teardown_is_reported(make: MakeType):
     """Regression (bug 3): this used to end STOPPED with no error."""
     error = Boom()
     calls = iter([None, error])
@@ -112,18 +110,16 @@ def test_base_exception_in_final_teardown_is_reported(
     svc = make(backoff=0, teardown_hook=teardown_hook)
     svc.call(Flaky(1)).result(TIMEOUT)  # first teardown, after the failure, is fine
     assert svc.join(0.01) is False
-    finish(svc)
-    assert [a.exc_value for a in thread_exceptions] == [error]  # it did escape
+    svc.stop()
+    assert join_failed(svc) is error
     assert svc.status.state is State.FAILED
     assert svc.status.error is error
     check_history(svc.statuses, svc.status)
 
 
-def test_teardown_crash_after_task_crash_reports_the_later_error(
-    make: MakeType, thread_exceptions
-):
+def test_teardown_crash_after_task_crash_reports_the_later_error(make: MakeType):
     """If a crash is followed by another from teardown, status.error is the
-    one that escaped the thread, with the first kept as its __context__."""
+    one that `join` raises, with the first kept as its __context__."""
     first, second = Boom("task"), Boom("teardown")
 
     def teardown_hook():
@@ -135,11 +131,10 @@ def test_teardown_crash_after_task_crash_reports_the_later_error(
     svc = make(teardown_hook=teardown_hook)
     svc.warm_up().result(TIMEOUT)  # so the crash path has something to tear down
     assert svc.call(task).exception(TIMEOUT) is first
-    assert svc.join(TIMEOUT)
+    assert join_failed(svc) is second
     assert svc.status.state is State.FAILED
     assert svc.status.error is second
     assert second.__context__ is first
-    assert [a.exc_value for a in thread_exceptions] == [second]
 
 
 def test_thread_start_failure_fails_the_service(monkeypatch):

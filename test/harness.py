@@ -33,6 +33,7 @@ from aamon.service import (
     Directive,
     PollingService,
     Service,
+    ServiceError,
     State,
     Status,
     background,
@@ -264,6 +265,13 @@ def assert_join_error(error: BaseException | None):
     assert type(error) is RuntimeError
     assert "own worker thread" in str(error)
     assert error.__cause__ is None, "the wrapper must not leak as a cause"
+
+
+def join_failed(svc: Service) -> BaseException | None:
+    """Join `svc`, which must raise `ServiceError`. Return its cause."""
+    with pytest.raises(ServiceError) as info:
+        svc.join(TIMEOUT)
+    return info.value.__cause__
 
 
 def started[T: Service](svc: T) -> T:

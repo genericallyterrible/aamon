@@ -18,6 +18,7 @@ from harness import (
     Poller,
     assert_join_error,
     finish,
+    join_failed,
     wait_for_events,
     wait_until,
 )
@@ -203,13 +204,12 @@ def test_cancel_interrupts_poll(make: MakeType):
     wait_for_events(svc, ["setup", "poll", "teardown"])
 
 
-def test_join_in_poll_fails_the_service(make: MakeType, thread_exceptions):
+def test_join_in_poll_fails_the_service(make: MakeType):
     svc = make(Poller, poll_hook=lambda: svc.join())
     error = svc.echo(1).exception(TIMEOUT)
     assert_join_error(error)
-    assert svc.join(TIMEOUT)
+    assert join_failed(svc) is error
     assert svc.status.state is State.FAILED
-    assert [a.exc_value for a in thread_exceptions] == [error]
 
 
 def test_async_poll_releases_waiting_tasks():

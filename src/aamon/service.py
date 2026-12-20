@@ -19,7 +19,6 @@ from collections.abc import Awaitable, Callable, Coroutine, Generator
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum, StrEnum
-from queue import ShutDown
 from threading import RLock, Thread, current_thread
 from types import TracebackType
 from typing import Any, Concatenate, Final, Self, overload
@@ -184,6 +183,20 @@ class Status:
         if self.error is not None:
             text += f", {self.error!r}"
         return text
+
+
+class ServiceError(RuntimeError):
+    """The service itself failed, or can no longer take tasks.
+
+    `Service.join` and leaving a ``with`` block raise it, chained from the cause,
+    when the service failed in `Service.setup`, `PollingService.poll`,
+    `Service.teardown` or a future's done callback, or crashed on a
+    `BaseException`. A decorated method raises it when the service is stopping
+    or has finished, chained from the failure if there was one.
+
+    It is never raised because a task failed: a task's error goes to its
+    future, and nowhere else.
+    """
 
 
 class Unrecoverable(BaseException):
@@ -366,8 +379,9 @@ def background[S: "Service", **P, R](
 
     Raises
     ------
-    queue.ShutDown
-        Raised by the returned method when the service is stopping.
+    ServiceError
+        Raised by the returned method when the service is stopping or has
+        finished.
     RuntimeError
         Raised by the returned method if the service was never started.
 
@@ -692,7 +706,7 @@ class Service:
             try:
                 self._worker.start()
             except BaseException as e:
-                self._request(_Mode.CANCEL)  # so that later calls raise ShutDown
+                self._request(_Mode.CANCEL)  # so that later calls raise ServiceError
                 self._update(state=State.FAILED, error=e)
                 self._cancel_queued()
                 self._loop.close()
@@ -740,6 +754,12 @@ class Service:
 
         Raises
         ------
+        ServiceError
+            Once the thread has exited, if the service failed in `setup`,
+            `PollingService.poll` or `teardown`, in a future's done callback, or
+            by a `BaseException`, with that error as its cause. Every call
+            raises it. A task's own error never does: it is in the task's
+            future, and `Status.error`.
         RuntimeError
             If the service was never started, or if called from `on_status`.
         Unrecoverable
@@ -763,7 +783,13 @@ class Service:
                 )
             )
         self._worker.join(timeout)
-        return not self._worker.is_alive()
+        if self._worker.is_alive():
+            return False
+        if self._crash_error is not None:
+            raise ServiceError(
+                f"{type(self).__name__} failed: {self._crash_error!r}"
+            ) from self._crash_error
+        return True
 
     def __enter__(self) -> Self:
         """Start the service, if needed, and return it.
@@ -792,13 +818,19 @@ class Service:
     ) -> None:
         """Drain the queue, or cancel if the block raised, then `join`.
 
+        Raises `ServiceError` as `join` does. If the block raised, that error
+        propagates instead, and a service failure is only logged.
+
         If stopping or waiting is itself interrupted, for example by Ctrl+C
         during the drain, the service is cancelled and the interruption
         propagates.
         """
         if exc_type is not None:
             self.cancel()
-            self.join()
+            try:
+                self.join()
+            except ServiceError as e:
+                _logger.error("service failed as its with block raised", exc_info=e)
             return
 
         try:
@@ -1153,11 +1185,7 @@ class Service:
     def _run(self) -> None:
         """Run the event loop until the service has shut down.
 
-        Raises
-        ------
-        BaseException
-            The error that crashed the service, so that `threading.excepthook`
-            reports it.
+        The error that crashed the service, if any, is raised by `join`.
         """
         # The runner also cleans up: leftover asyncio tasks, async generators,
         # and the default executor.
@@ -1171,8 +1199,6 @@ class Service:
                     # KeyboardInterrupt and SystemExit escape the loop when a
                     # task's own subtask raises them.
                     self._crash(e)
-        if self._crash_error is not None:
-            raise self._crash_error
 
     async def _main(self) -> None:
         """Schedule jobs, shut down, and publish the final state."""
@@ -1241,7 +1267,7 @@ class Service:
 
         Raises
         ------
-        queue.ShutDown
+        ServiceError
             If the service is stopping, unless the caller is a task of this
             service and the service is draining.
         RuntimeError
@@ -1252,7 +1278,10 @@ class Service:
             if self._mode is not _Mode.RUN and not (
                 from_task and self._mode is _Mode.DRAIN
             ):
-                raise ShutDown
+                name = type(self).__name__
+                if self._failed:
+                    raise ServiceError(f"{name} has failed") from self._status.error
+                raise ServiceError(f"{name} is stopping or has stopped") from None
             if not self._started:
                 raise RuntimeError(
                     f"call {type(self).__name__}.start() or use a `with` block "

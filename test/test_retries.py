@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
-import queue
 import threading
 import time
 from concurrent.futures import CancelledError
@@ -26,6 +25,7 @@ from harness import (
     fast_enough,
     finish,
     fixed_clock,
+    join_failed,
     wait_for_events,
     wait_until,
 )
@@ -34,6 +34,7 @@ import aamon.service as service_module
 from aamon.service import (
     FailureBehavior,
     Service,
+    ServiceError,
     State,
     Unrecoverable,
     background,
@@ -74,8 +75,9 @@ def test_gives_up_after_max_failures(make: MakeType):
     assert status.stopping
     assert status.error is flaky.errors[-1]
     assert (status.consecutive_failures, status.lifetime_failures) == (3, 3)
-    with pytest.raises(queue.ShutDown):
+    with pytest.raises(ServiceError) as info:
         svc.hold(gate)
+    assert info.value.__cause__ is flaky.errors[-1]
 
 
 def test_setup_failure_counts_as_an_attempt_and_tears_down(make: MakeType):
@@ -336,7 +338,7 @@ def test_explicit_strict_gives_up_on_all_work(make: MakeType):
     assert svc.join(TIMEOUT)
     assert queued.cancelled()
     assert svc.status.state is State.FAILED
-    with pytest.raises(queue.ShutDown):
+    with pytest.raises(ServiceError):
         svc.echo(1)
 
 
@@ -533,7 +535,7 @@ def test_forgiving_carries_on_after_join_in_a_task(make: MakeType):
     assert finish(svc).state is State.STOPPED
 
 
-def test_forgiving_still_crashes_on_base_exception(make: MakeType, thread_exceptions):
+def test_forgiving_still_crashes_on_base_exception(make: MakeType):
     svc = make(failure_behavior=FailureBehavior.FORGIVING)
     gate = Gate()
     svc.hold(gate)
@@ -547,10 +549,9 @@ def test_forgiving_still_crashes_on_base_exception(make: MakeType, thread_except
     queued = svc.echo(1)
     gate.release.set()
     assert crashing.exception(TIMEOUT) is error
-    assert svc.join(TIMEOUT)
+    assert join_failed(svc) is error
     assert queued.cancelled()
     assert svc.status.state is State.FAILED
-    assert [args.exc_value for args in thread_exceptions] == [error]
 
 
 def test_failure_lets_others_finish_before_teardown():

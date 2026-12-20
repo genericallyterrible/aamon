@@ -20,6 +20,7 @@ from harness import (
     assert_join_error,
     check_history,
     finish,
+    join_failed,
     started,
     wait_until,
 )
@@ -50,12 +51,10 @@ def test_waiting_on_own_future_inside_task_cannot_complete(make: MakeType):
 
 
 @pytest.mark.parametrize("where", ["task", "setup", "teardown"])
-def test_join_on_the_worker_fails_the_service(
-    make: MakeType, thread_exceptions, where: str
-):
+def test_join_on_the_worker_fails_the_service(make: MakeType, where: str):
     """join() on the worker would deadlock. It fails the service at once: no
-    retry, and queued tasks are cancelled. From a task the worker exits
-    normally; from setup or teardown the error escapes the thread."""
+    retry, and queued tasks are cancelled. From setup or teardown, `join`
+    raises `ServiceError` from the error."""
     entered, release = threading.Event(), threading.Event()
 
     class Joiner(Recorder):
@@ -78,14 +77,15 @@ def test_join_on_the_worker_fails_the_service(
     release.set()
     error = future.exception(TIMEOUT)
     assert_join_error(error)
-    assert svc.join(TIMEOUT)
+    if where == "task":  # the task's error is its own: join does not raise
+        assert svc.join(TIMEOUT)
+    else:
+        assert join_failed(svc) is error
     assert queued.cancelled()
     status = svc.status
     assert status.state is State.FAILED
     assert status.error is error
     assert status.lifetime_failures == (0 if where == "setup" else 1)  # no retry
-    escaped = [] if where == "task" else [error]
-    assert [a.exc_value for a in thread_exceptions] == escaped
     check_history(svc.statuses, status)
 
 

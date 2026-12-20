@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-import queue
 import threading
 import time
 from concurrent.futures import CancelledError, Future
@@ -24,6 +23,7 @@ from harness import (
 
 from aamon.service import (
     Service,
+    ServiceError,
     State,
     background,
 )
@@ -295,14 +295,14 @@ def test_stop_without_drain_finishes_current_and_cancels_rest(make: MakeType):
     assert svc.status.completed == 1
 
 
-def test_submit_after_stop_raises_shutdown(make: MakeType):
+def test_submit_after_stop_raises_service_error(make: MakeType):
     svc = make()
     svc.stop()
     assert not svc.status.accepting
-    with pytest.raises(queue.ShutDown):
+    with pytest.raises(ServiceError):
         svc.echo(1)
     assert svc.join(TIMEOUT)
-    with pytest.raises(queue.ShutDown):
+    with pytest.raises(ServiceError):
         svc.warm_up()
 
 
@@ -389,7 +389,7 @@ def test_helper_thread_of_a_task_cannot_queue_follow_ups(make: MakeType):
         def helper():
             try:
                 svc.echo(1)
-            except queue.ShutDown as e:
+            except ServiceError as e:
                 errors.append(e)
 
         t = threading.Thread(target=helper)
@@ -406,8 +406,8 @@ def test_helper_thread_of_a_task_cannot_queue_follow_ups(make: MakeType):
 
 
 def test_follow_up_after_abort_fails_the_task(make: MakeType):
-    """Rough edge: ShutDown is an Exception, so a task whose follow-up is
-    refused counts as a failure and its future holds ShutDown."""
+    """Rough edge: ServiceError is an Exception, so a task whose follow-up is
+    refused counts as a failure and its future holds ServiceError."""
     svc = make(backoff=0)
     gate = Gate()
 
@@ -420,10 +420,10 @@ def test_follow_up_after_abort_fails_the_task(make: MakeType):
     gate.wait_started()
     svc.stop(drain=False)
     gate.release.set()
-    assert isinstance(future.exception(TIMEOUT), queue.ShutDown)
+    assert isinstance(future.exception(TIMEOUT), ServiceError)
     assert svc.join(TIMEOUT)
     assert svc.status.state is State.STOPPED
-    assert isinstance(svc.status.error, queue.ShutDown)
+    assert isinstance(svc.status.error, ServiceError)
     assert svc.status.lifetime_failures == 1
 
 

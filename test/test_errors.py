@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import queue
 import threading
 import traceback
 from collections.abc import Callable
@@ -23,6 +22,7 @@ from harness import (
     brief,
     check_history,
     finish,
+    join_failed,
     wait_for_events,
     wait_until,
 )
@@ -31,6 +31,7 @@ import aamon.service as service_module
 from aamon.service import (
     FailureBehavior,
     Service,
+    ServiceError,
     State,
     Unrecoverable,
     background,
@@ -45,7 +46,7 @@ from aamon.service import (
     "exc_type", [Boom, KeyboardInterrupt, SystemExit, GeneratorExit]
 )
 def test_base_exception_in_task_crashes_worker(
-    make: MakeType, thread_exceptions, exc_type: type[BaseException]
+    make: MakeType, exc_type: type[BaseException]
 ):
     svc = make()
     gate = Gate()
@@ -60,23 +61,20 @@ def test_base_exception_in_task_crashes_worker(
     queued = [svc.echo(i) for i in range(3)]
     gate.release.set()
     assert crashing.exception(TIMEOUT) is error
-    assert svc.join(TIMEOUT)
+    assert join_failed(svc) is error
     assert all(f.cancelled() for f in queued)
     status = svc.status
     assert status.state is State.FAILED
     assert status.error is error
     wait_for_events(svc, ["setup", "teardown"])
-    # Rough edge: the exception escapes the worker thread. For SystemExit the
-    # default excepthook says nothing, so a sys.exit() in a task quietly
-    # kills the service, not the program.
-    assert [args.exc_value for args in thread_exceptions] == [error]
-    assert [args.thread for args in thread_exceptions] == [svc._worker]
-    with pytest.raises(queue.ShutDown):
+    # The exception does not escape the worker thread: `join` reports it.
+    with pytest.raises(ServiceError) as info:
         svc.echo(1)
+    assert info.value.__cause__ is error
     check_history(svc.statuses, status)
 
 
-def test_base_exception_in_setup_crashes_worker(make: MakeType, thread_exceptions):
+def test_base_exception_in_setup_crashes_worker(make: MakeType):
     error = Boom()
 
     def setup_hook():
@@ -85,13 +83,12 @@ def test_base_exception_in_setup_crashes_worker(make: MakeType, thread_exception
     svc = make(setup_hook=setup_hook)
     future = svc.echo(1)
     assert future.exception(TIMEOUT) is error
-    assert svc.join(TIMEOUT)
+    assert join_failed(svc) is error
     assert svc.status.state is State.FAILED
     wait_for_events(svc, ["setup", "teardown"])
-    assert len(thread_exceptions) == 1
 
 
-def test_crash_while_draining_cancels_follow_ups(make: MakeType, thread_exceptions):
+def test_crash_while_draining_cancels_follow_ups(make: MakeType):
     svc = make()
     gate = Gate()
     follow_ups = []
@@ -106,14 +103,12 @@ def test_crash_while_draining_cancels_follow_ups(make: MakeType, thread_exceptio
     svc.stop()
     gate.release.set()
     assert isinstance(crashing.exception(TIMEOUT), Boom)
-    assert svc.join(TIMEOUT)
+    assert isinstance(join_failed(svc), Boom)
     assert len(follow_ups) == 1 and follow_ups[0].cancelled()
     assert svc.status.state is State.FAILED
 
 
-def test_base_exception_in_teardown_during_retry_fails_service(
-    make: MakeType, thread_exceptions
-):
+def test_base_exception_in_teardown_during_retry_fails_service(make: MakeType):
     error = Boom()
 
     def teardown_hook():
@@ -123,28 +118,24 @@ def test_base_exception_in_teardown_during_retry_fails_service(
     future = svc.call(Flaky(1))
     # Rough edge: the future gets teardown's exception, not the task's.
     assert future.exception(TIMEOUT) is error
-    assert svc.join(TIMEOUT)
+    assert join_failed(svc) is error
     assert svc.status.state is State.FAILED
     assert svc.status.error is error
 
 
-def test_crash_during_backoff_never_reports_backoff_without_retry_at(
-    make: MakeType, thread_exceptions
-):
+def test_crash_during_backoff_never_reports_backoff_without_retry_at(make: MakeType):
     def teardown_hook():
         raise Boom
 
     svc = make(backoff=0, teardown_hook=teardown_hook)
     svc.call(Flaky(1))
-    assert svc.join(TIMEOUT)
+    join_failed(svc)
     assert not [
         s for s in svc.statuses if s.state is State.BACKOFF and s.retry_at is None
     ]
 
 
-def test_base_exception_in_done_callback_crashes_with_that_error(
-    make: MakeType, thread_exceptions
-):
+def test_base_exception_in_done_callback_crashes_with_that_error(make: MakeType):
     """Done-callbacks run on the worker inside set_result(), and
     concurrent.futures only catches Exception from them. The crash must
     report the callback's error, not an InvalidStateError from trying to
@@ -161,16 +152,13 @@ def test_base_exception_in_done_callback_crashes_with_that_error(
     future.add_done_callback(callback)
     gate.release.set()
     assert future.result(TIMEOUT) == "held"  # the result stands
-    assert svc.join(TIMEOUT)
+    assert join_failed(svc) is error
     assert queued.cancelled()
     assert svc.status.state is State.FAILED
     assert svc.status.error is error
-    assert [a.exc_value for a in thread_exceptions] == [error]
 
 
-def test_join_in_done_callback_fails_the_service_cleanly(
-    make: MakeType, thread_exceptions, caplog
-):
+def test_join_in_done_callback_fails_the_service_cleanly(make: MakeType, caplog):
     svc = make()
     gate = Gate()
     future = svc.hold(gate)
@@ -178,10 +166,9 @@ def test_join_in_done_callback_fails_the_service_cleanly(
     with caplog.at_level(logging.ERROR, logger=service_module.__name__):
         gate.release.set()
         assert future.result(TIMEOUT) == "held"
-        assert svc.join(TIMEOUT)
+        assert join_failed(svc) is svc.status.error
     assert svc.status.state is State.FAILED
     assert_join_error(svc.status.error)
-    assert [a.exc_value for a in thread_exceptions] == [svc.status.error]
     assert any(
         r.exc_info and r.exc_info[1] is svc.status.error for r in caplog.records
     ), "the unwrapped error should be logged"
@@ -215,10 +202,7 @@ def test_resource_errors_are_retried_like_any_exception(
 
 
 @pytest.mark.parametrize("error_type", [KeyboardInterrupt, SystemExit, GeneratorExit])
-def test_base_exception_crashes_after_others_finish(error_type, monkeypatch):
-    crashed = []
-    monkeypatch.setattr(threading, "excepthook", lambda a: crashed.append(a.exc_type))
-
+def test_base_exception_crashes_after_others_finish(error_type):
     class S(EventedService):
         @background
         async def boom(self):
@@ -228,16 +212,14 @@ def test_base_exception_crashes_after_others_finish(error_type, monkeypatch):
     svc.start()
     other = svc.wait(0.1, "other")
     boom = svc.boom()
-    assert svc.join(TIMEOUT)
+    assert isinstance(join_failed(svc), error_type)
     assert isinstance(boom.exception(0), error_type)
     assert other.result(0) == "other"
     assert svc.status.state is State.FAILED
     assert svc.events[-1] == "teardown"
 
 
-def test_teardown_crash_during_retry_reaches_the_waiting_task(monkeypatch):
-    monkeypatch.setattr(threading, "excepthook", lambda args: None)
-
+def test_teardown_crash_during_retry_reaches_the_waiting_task():
     class Boom(BaseException):
         pass
 
@@ -253,12 +235,12 @@ def test_teardown_crash_during_retry_reaches_the_waiting_task(monkeypatch):
     svc.start()
     future = svc.fail()
     assert isinstance(future.exception(TIMEOUT), Boom)
-    assert svc.join(TIMEOUT)
+    assert isinstance(join_failed(svc), Boom)
 
 
 @pytest.mark.parametrize("exc_type", [KeyboardInterrupt, SystemExit])
 def test_interrupt_in_a_subtask_crashes_the_service(
-    make: MakeType, thread_exceptions, exc_type: type[BaseException]
+    make: MakeType, exc_type: type[BaseException]
 ):
     """asyncio re-raises these out of the loop when a task of the loop raises
     them, as a task's own subtask can."""
@@ -274,15 +256,12 @@ def test_interrupt_in_a_subtask_crashes_the_service(
         subtask.exception()  # retrieved, so asyncio does not log it as lost
 
     svc.call(task)
-    assert svc.join(TIMEOUT)
+    assert join_failed(svc) is error
     assert svc.status.state is State.FAILED
     assert svc.status.error is error
-    assert [a.exc_value for a in thread_exceptions] == [error]
 
 
-def test_bug_in_the_scheduler_fails_the_service_and_cancels_the_queue(
-    make: MakeType, thread_exceptions
-):
+def test_bug_in_the_scheduler_fails_the_service_and_cancels_the_queue(make: MakeType):
     """A bug in the service itself must not leave callers waiting."""
     error = RuntimeError("scheduler bug")
 
@@ -293,11 +272,10 @@ def test_bug_in_the_scheduler_fails_the_service_and_cancels_the_queue(
 
     svc = make(Buggy)
     queued = svc.echo(1)
-    assert svc.join(TIMEOUT)
+    assert join_failed(svc) is error
     assert queued.cancelled()
     assert svc.status.state is State.FAILED
     assert svc.status.error is error
-    assert [a.exc_value for a in thread_exceptions] == [error]
 
 
 # ---------------------------------------------------------------------------
@@ -342,8 +320,9 @@ def test_unrecoverable_gives_up_on_everything_when_strict(make: MakeType):
     assert queued.cancelled()
     assert svc.status.state is State.FAILED
     assert svc.status.error is error
-    with pytest.raises(queue.ShutDown):
+    with pytest.raises(ServiceError) as info:
         svc.echo(1)
+    assert info.value.__cause__ is error
 
 
 def test_unrecoverable_fails_only_that_task_when_forgiving(make: MakeType):
@@ -575,11 +554,9 @@ def test_join_raises_unrecoverable_around_a_runtime_error_on_the_worker(
 
 
 @pytest.mark.parametrize("where", ["setup", "poll", "teardown"])
-def test_unrecoverable_in_a_hook_fails_the_service(
-    make: MakeType, thread_exceptions, where: str
-):
+def test_unrecoverable_in_a_hook_fails_the_service(make: MakeType, where: str):
     """Like join() on the worker: no retry, queued tasks are cancelled, and the
-    wrapped error escapes the thread."""
+    `join` raises `ServiceError` from the wrapped error."""
     error = OSError(f"fatal in {where}")
     entered, release = threading.Event(), threading.Event()
 
@@ -595,20 +572,17 @@ def test_unrecoverable_in_a_hook_fails_the_service(
     queued = svc.echo(1)  # too late for the first round
     release.set()
     assert future.exception(TIMEOUT) is error
-    assert svc.join(TIMEOUT)
+    assert join_failed(svc) is error
     assert queued.cancelled()
     status = svc.status
     assert status.state is State.FAILED
     assert status.error is error
     assert error.__cause__ is None
     assert status.lifetime_failures == (1 if where == "teardown" else 0)  # no retry
-    assert [a.exc_value for a in thread_exceptions] == [error]
     check_history(svc.statuses, status)
 
 
-def test_unrecoverable_in_a_done_callback_fails_the_service(
-    make: MakeType, thread_exceptions
-):
+def test_unrecoverable_in_a_done_callback_fails_the_service(make: MakeType):
     svc = make()
     gate = Gate()
     error = OSError("fatal in callback")
@@ -621,16 +595,13 @@ def test_unrecoverable_in_a_done_callback_fails_the_service(
     future.add_done_callback(callback)
     gate.release.set()
     assert future.result(TIMEOUT) == "held"  # the result stands
-    assert svc.join(TIMEOUT)
+    assert join_failed(svc) is error
     assert queued.cancelled()
     assert svc.status.state is State.FAILED
     assert svc.status.error is error
-    assert [a.exc_value for a in thread_exceptions] == [error]
 
 
-def test_unrecoverable_in_final_teardown_fails_the_service(
-    make: MakeType, thread_exceptions
-):
+def test_unrecoverable_in_final_teardown_fails_the_service(make: MakeType):
     error = OSError("fatal in teardown")
 
     def teardown_hook():
@@ -638,10 +609,10 @@ def test_unrecoverable_in_final_teardown_fails_the_service(
 
     svc = make(teardown_hook=teardown_hook)
     svc.warm_up().result(TIMEOUT)
-    finish(svc)
+    svc.stop()
+    assert join_failed(svc) is error
     assert svc.status.state is State.FAILED
     assert svc.status.error is error
-    assert [a.exc_value for a in thread_exceptions] == [error]
 
 
 def test_unrecoverable_from_a_task_group():

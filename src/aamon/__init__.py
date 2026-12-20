@@ -4,6 +4,7 @@ from .service import Directive as Directive
 from .service import FailureBehavior as FailureBehavior
 from .service import PollingService as PollingService
 from .service import Service as Service
+from .service import ServiceError as ServiceError
 from .service import State as State
 from .service import Status as Status
 from .service import TaskFuture as TaskFuture

@@ -9,6 +9,8 @@ import threading
 import pytest
 from harness import TIMEOUT, Recorder, started, wait_until
 
+from aamon import ServiceError
+
 
 def pytest_collection_modifyitems(items):
     """Give every test a hard time limit, if pytest-timeout is installed."""
@@ -41,7 +43,13 @@ def make():
     yield factory
     for svc in made:
         svc.cancel()
-    stuck = [svc for svc in made if not svc.join(TIMEOUT)]
+    stuck = []
+    for svc in made:
+        try:
+            if not svc.join(TIMEOUT):
+                stuck.append(svc)
+        except ServiceError:  # tests that crash a service check that themselves
+            pass
     assert not stuck, f"services did not stop: {stuck}"
 
 

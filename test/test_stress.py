@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import itertools
-import queue
 import random
 import threading
 import time
@@ -23,6 +22,7 @@ from harness import (
 
 from aamon.service import (
     FailureBehavior,
+    ServiceError,
     State,
 )
 
@@ -41,7 +41,7 @@ def test_concurrent_submitters_then_drain_runs_every_accepted_task(
         for i in itertools.count():
             try:
                 futures.append(svc.call(executed.append, (tid, i)))
-            except queue.ShutDown:
+            except ServiceError:
                 break
             if stop_now.is_set() and i > 2000:  # stay bounded if stop is slow
                 break
@@ -84,7 +84,7 @@ def test_concurrent_submitters_then_cancel_resolves_every_future(
         while True:
             try:
                 future = svc.call(task)
-            except queue.ShutDown:
+            except ServiceError:
                 return
             with lock:
                 accepted.append(future)
@@ -162,7 +162,7 @@ def test_status_history_under_random_failures_and_shutdown(chaos):
         for _ in range(rng.randint(1, 10)):
             try:
                 futures.append(svc.call(Flaky(rng.randint(0, 3))))
-            except queue.ShutDown:  # it already gave up on an earlier task
+            except ServiceError:  # it already gave up on an earlier task
                 break
         time.sleep(rng.random() * 0.002)
         rng.choice([svc.stop, svc.cancel, lambda: svc.stop(drain=False)])()
