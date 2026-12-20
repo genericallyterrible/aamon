@@ -480,6 +480,8 @@ class Service:
     ----------
     status : Status
         The latest status.
+    max_failures, failure_behavior, backoff, max_backoff, daemon
+        The parameters above. They are read-only.
 
     Raises
     ------
@@ -532,11 +534,11 @@ class Service:
         if not math.isfinite(max_backoff) or max_backoff < 0:
             raise ValueError("max_backoff must be finite and >= 0")
 
-        self.max_failures = max_failures
-        self.failure_behavior = FailureBehavior(failure_behavior)
-        self.backoff = backoff
-        self.max_backoff = max_backoff
-        self.daemon = daemon
+        self._max_failures = max_failures
+        self._failure_behavior = FailureBehavior(failure_behavior)
+        self._backoff = backoff
+        self._max_backoff = max_backoff
+        self._daemon = daemon
 
         # Shared between threads, guarded by `_lock`.
         self._lock = RLock()
@@ -641,6 +643,31 @@ class Service:
         """
 
     # ---- public API ----
+
+    @property
+    def max_failures(self) -> int:
+        """Maximum number of attempts, including the first."""
+        return self._max_failures
+
+    @property
+    def failure_behavior(self) -> FailureBehavior:
+        """What the service does when a task fails `max_failures` times."""
+        return self._failure_behavior
+
+    @property
+    def backoff(self) -> float:
+        """Seconds from a failure to the first retry."""
+        return self._backoff
+
+    @property
+    def max_backoff(self) -> float:
+        """Upper limit on the wait before a retry, in seconds."""
+        return self._max_backoff
+
+    @property
+    def daemon(self) -> bool:
+        """Whether the service's thread is a daemon thread."""
+        return self._daemon
 
     @property
     def status(self) -> Status:
@@ -1297,11 +1324,16 @@ class PollingService(Service):
             max_backoff=max_backoff,
             daemon=daemon,
         )
-        self.interval = interval
+        self._interval = interval
         self._held: deque[_Job] = deque()
         """Requeued jobs that wait for the next tick."""
         self._due = -math.inf
         """The `time.monotonic` value of the next tick."""
+
+    @property
+    def interval(self) -> float:
+        """Seconds from one tick to the next. Read-only."""
+        return self._interval
 
     def poll(self) -> Coroutine[Any, Any, None] | None:
         """Fetch the state that tasks share. May be ``async def``.

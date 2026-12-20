@@ -160,6 +160,11 @@ def test_public_service_api():
         "stop",
         "cancel",
         "join",
+        "max_failures",
+        "failure_behavior",
+        "backoff",
+        "max_backoff",
+        "daemon",
     }
     assert isinstance(inspect.getattr_static(Service, "status"), property)
 

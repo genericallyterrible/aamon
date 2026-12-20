@@ -262,15 +262,19 @@ def test_abort_during_backoff_fails_future_with_last_error(make: MakeType, how: 
     assert status.consecutive_failures == 1
 
 
-def test_changing_max_failures_after_init(make: MakeType):
-    """Rough edge: the attribute is live, but Status.max_failures is not."""
+def test_parameters_are_read_only(make: MakeType):
+    """The parameters are read-only, so they can't drift from `Status`."""
     svc = make(backoff=0, max_failures=5)
-    svc.max_failures = 1
-    svc.call(Flaky(5)).exception(TIMEOUT)
-    assert svc.join(TIMEOUT)
-    assert svc.status.state is State.FAILED
-    assert svc.status.lifetime_failures == 1
-    assert svc.status.max_failures == 5
+    for name in (
+        "max_failures",
+        "failure_behavior",
+        "backoff",
+        "max_backoff",
+        "daemon",
+    ):
+        with pytest.raises(AttributeError):
+            setattr(svc, name, 1)
+    assert svc.max_failures == svc.status.max_failures == 5
 
 
 def test_task_raising_futures_cancelled_error_is_retried(make: MakeType):

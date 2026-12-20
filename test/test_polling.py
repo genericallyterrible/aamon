@@ -55,7 +55,8 @@ def test_zero_interval_does_not_starve_new_tasks(make: MakeType):
 def test_polling_service_api():
     public = {name for name in dir(PollingService) if not name.startswith("_")}
     assert public == {name for name in dir(Service) if not name.startswith("_")} | {
-        "poll"
+        "poll",
+        "interval",
     }
     params = inspect.signature(PollingService.__init__).parameters
     base = inspect.signature(Service.__init__).parameters
