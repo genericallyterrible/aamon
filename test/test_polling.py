@@ -10,7 +10,6 @@ import time
 
 import pytest
 from harness import (
-    SLACK,
     TIMEOUT,
     Flaky,
     Gate,
@@ -80,7 +79,7 @@ def test_no_polling_without_tasks(make: MakeType):
     assert svc.events == ["setup", "poll"]
 
 
-def test_tasks_in_a_round_share_one_poll(make: MakeType):
+def test_new_tasks_share_the_latest_poll(make: MakeType):
     svc = make(Poller, interval=0.05)
     gate = Gate()
     svc.hold(gate)
@@ -88,25 +87,30 @@ def test_tasks_in_a_round_share_one_poll(make: MakeType):
     futures = [svc.echo(i) for i in range(3)]
     gate.release.set()
     assert [f.result(TIMEOUT) for f in futures] == [0, 1, 2]
-    assert svc.events == ["setup", "poll", "poll"]
+    assert svc.events == ["setup", "poll"]  # new tasks never wait for a tick
 
 
-def test_new_task_waits_for_a_fresh_poll(make: MakeType):
+def test_new_task_runs_at_once_on_the_old_poll(make: MakeType):
     polled = []
-    svc = make(Poller, interval=0.3, poll_hook=lambda: polled.append(time.monotonic()))
+    svc = make(Poller, interval=60, poll_hook=lambda: polled.append(time.monotonic()))
     svc.echo(1).result(TIMEOUT)
-    queued_at = time.monotonic()
-    seen = svc.call(lambda: polled[-1]).result(TIMEOUT)
-    assert seen >= queued_at
-    assert polled[1] - polled[0] >= 0.3 - SLACK
+    seen = svc.call(lambda: polled[-1]).result(TIMEOUT)  # not 60 s later
+    assert polled == [seen]
 
 
-def test_task_after_the_deadline_is_polled_for_at_once(make: MakeType):
+def test_requeued_task_after_the_deadline_is_polled_for_at_once(make: MakeType):
     interval = 0.05
     svc = make(Poller, interval=interval)
-    svc.echo(1).result(TIMEOUT)
-    time.sleep(2 * interval)  # the next round is now overdue
-    svc.echo(2).result(TIMEOUT)
+    runs = []
+
+    def task():
+        runs.append(1)
+        if len(runs) == 1:
+            time.sleep(2 * interval)  # the next tick is now overdue
+            return REQUEUE
+        return "done"
+
+    assert svc.call(task).result(TIMEOUT) == "done"
     finish(svc)
     # Waiting for a round that is already due would show as WAITING.
     assert State.WAITING not in [s.state for s in svc.statuses]
@@ -160,12 +164,17 @@ def test_task_failure_polls_again_without_waiting(make: MakeType):
 def test_stopping_between_polls(make: MakeType, drain: bool):
     """Draining polls once more without waiting. Aborting does not poll."""
     svc = make(Poller, interval=60)
-    svc.echo(1).result(TIMEOUT)
-    waiting = svc.echo(2)
+    runs = []
+
+    def task():
+        runs.append(1)
+        return REQUEUE if len(runs) == 1 else "done"
+
+    waiting = svc.call(task)  # requeued, so it waits for the next tick
     wait_until(lambda: svc.status.state is State.WAITING, message="waiting")
     finish(svc, drain=drain)
     if drain:
-        assert waiting.result(0) == 2
+        assert waiting.result(0) == "done"
     else:
         assert waiting.cancelled()
     assert svc.events.count("poll") == (2 if drain else 1)
@@ -214,7 +223,7 @@ def test_async_poll_releases_waiting_tasks():
         assert svc.until(3).result(TIMEOUT) == 3
 
 
-def test_polling_tasks_queued_together_share_one_poll():
+def test_polling_new_tasks_share_the_latest_poll():
     class S(PollingService):
         polls = 0
 
@@ -228,4 +237,4 @@ def test_polling_tasks_queued_together_share_one_poll():
     with S(interval=0.1) as svc:
         svc.seen().result(TIMEOUT)
         futures = [svc.seen() for _ in range(5)]
-        assert [f.result(TIMEOUT) for f in futures] == [2] * 5
+        assert [f.result(TIMEOUT) for f in futures] == [1] * 5

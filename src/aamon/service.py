@@ -1339,11 +1339,13 @@ class PollingService(Service):
     job on a server. Override `poll` to store that state on ``self``, and have
     each task return `REQUEUE` until the state says it is done.
 
-    Tasks wait for a shared tick, at most one every `interval` seconds. Each
-    tick polls, then starts the new and requeued tasks that were waiting, so a
-    task never starts on state polled before it was queued. With no tasks,
-    there is no polling. A failure in `poll` is handled like one in `setup`,
-    and a task failure tears down, so `poll` runs again before the retry.
+    A task that returns `REQUEUE` waits for the next tick, at most one every
+    `interval` seconds. Each tick polls, then starts the requeued tasks. A new
+    task does not wait for a tick: it starts at once on the latest state, which
+    may be up to `interval` old. The first task, and the first after a
+    failure, start after a poll. With no tasks, there is no polling. A failure
+    in `poll` is handled like one in `setup`, and a task failure tears down, so
+    `poll` runs again before the retry.
 
     It takes the parameters of `Service`, and `interval`.
 
@@ -1426,18 +1428,19 @@ class PollingService(Service):
         return (self._held, self._inbox)
 
     def _release(self, *, flush: bool) -> float | None:
-        if not any(self._waiting()):
-            return None
-        now = time.monotonic()
-        if not flush and now < self._due:
-            return self._due - now
-        while self._held:
-            self._ready.append(self._held.popleft())
-        while self._inbox:
-            self._ready.append(self._inbox.popleft())
-        self._due = now + self.interval
-        self._stale = True  # poll before these start
-        return None
+        delay = None
+        if self._held:
+            now = time.monotonic()
+            if flush or now >= self._due:
+                self._ready.extend(self._held)
+                self._held.clear()
+                self._stale = True  # poll before these start
+            else:
+                delay = self._due - now
+        self._ready.extend(self._inbox)  # new tasks don't wait for a tick
+        self._inbox.clear()
+        return delay
 
     async def _refresh(self) -> None:
+        self._due = time.monotonic() + self._interval
         await _invoke(self.poll)
