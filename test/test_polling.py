@@ -7,9 +7,11 @@ import concurrent.futures
 import inspect
 import threading
 import time
+import weakref
 
 import pytest
 from harness import (
+    SLACK,
     TIMEOUT,
     Flaky,
     Gate,
@@ -18,6 +20,7 @@ from harness import (
     assert_join_error,
     fake_clock,
     finish,
+    flush,
     join_failed,
     wait_for_events,
     wait_until,
@@ -271,3 +274,66 @@ def test_polling_new_tasks_share_the_latest_poll():
         svc.seen().result(TIMEOUT)
         futures = [svc.seen() for _ in range(5)]
         assert [f.result(TIMEOUT) for f in futures] == [1] * 5
+
+
+def test_cancelled_requeued_task_is_let_go_at_once():
+    """It must not keep the service waiting, or hold its arguments, until a tick."""
+
+    class Payload:
+        pass
+
+    class S(PollingService):
+        @background
+        def again(self, payload: Payload):
+            return REQUEUE
+
+    with S(interval=60) as svc:
+        payload = Payload()
+        ref = weakref.ref(payload)
+        future = svc.again(payload)
+        del payload
+        wait_until(lambda: svc.status.state is State.WAITING, message="waiting")
+        assert future.cancel()
+        done, _ = concurrent.futures.wait([future], timeout=TIMEOUT)
+        assert done, "wait() was not woken until the next tick"
+        wait_until(lambda: svc.status.state is State.IDLE, message="idle")
+        wait_until(lambda: ref() is None, message="the arguments to be released")
+        assert future.cancelled()
+
+
+def test_cancelling_one_requeued_task_leaves_the_others(
+    make: MakeType, monkeypatch: pytest.MonkeyPatch
+):
+    clock = fake_clock(monkeypatch)
+    svc = make(Poller, interval=60)
+    runs: dict[str, int] = {}
+
+    def again(name: str):
+        runs[name] = runs.get(name, 0) + 1
+        return REQUEUE if runs[name] == 1 else name
+
+    first, second = svc.call(again, "first"), svc.call(again, "second")
+    wait_until(lambda: len(runs) == 2, message="both to run once")
+    wait_until(lambda: svc.status.state is State.WAITING, message="waiting")
+    assert first.cancel()
+    flush(svc)  # the cancelled one has been let go, and the other is still held
+    assert svc.status.state is State.WAITING
+    clock.advance(61)
+    assert svc.echo("next").result(TIMEOUT) == "next"  # the tick is due
+    assert second.result(TIMEOUT) == "second"
+    assert first.cancelled()
+    assert runs == {"first": 1, "second": 2}
+
+
+def test_cancelling_a_requeued_task_does_not_cut_a_backoff_short(make: MakeType):
+    backoff = 1.0
+    svc = make(Poller, interval=60, backoff=backoff, max_failures=3)
+    held = svc.call(lambda: REQUEUE)
+    wait_until(lambda: svc.status.state is State.WAITING, message="waiting")
+    flaky = Flaky(1)
+    future = svc.call(flaky)
+    wait_until(lambda: svc.status.state is State.BACKOFF, message="backoff")
+    assert held.cancel()  # wakes the scheduler, which must not end the wait
+    flush(svc)
+    assert future.result(TIMEOUT) == "ok"
+    assert flaky.call_times[1] - flaky.call_times[0] >= backoff - SLACK

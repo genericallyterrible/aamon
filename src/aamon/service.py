@@ -1494,6 +1494,13 @@ class PollingService(Service):
     def _waiting(self) -> tuple[deque[_Job], ...]:
         return (self._held, self._inbox)
 
+    def _interrupt(self, job: _Job) -> None:
+        super()._interrupt(job)
+        if job in self._held:  # let it go now, not at the next tick
+            self._held.remove(job)
+            self._drop(job.future)
+            self._wake.set()
+
     def _release(self, *, flush: bool) -> float | None:
         delay = None
         now = time.monotonic()
