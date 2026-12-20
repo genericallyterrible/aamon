@@ -24,7 +24,7 @@ import time
 import types
 from collections.abc import Callable, Coroutine
 from pathlib import Path
-from typing import Any, Protocol, overload
+from typing import Any, Literal, Protocol, overload
 
 import pytest
 
@@ -89,11 +89,11 @@ def fast_enough(measure: Callable[[], float], limit: float, attempts: int = 3) -
 class Gate:
     """Lets a test hold a task on the worker, then release it."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.started = threading.Event()
         self.release = threading.Event()
 
-    def wait_started(self):
+    def wait_started(self) -> None:
         """Wait until `started` is set, signaling that something is at the gate."""
         assert self.started.wait(TIMEOUT), "task never started"
 
@@ -103,18 +103,18 @@ class Flaky:
 
     def __init__(
         self,
-        failures,
+        failures: int,
         exc_type: type[Exception] = ValueError,
         result: str | Directive = "ok",
-    ):
+    ) -> None:
         self.failures = failures
         self.exc_type: type[Exception] = exc_type
         self.result = result
-        self.errors = []
-        self.calls = 0
-        self.call_times = []
+        self.errors: list[Exception] = []
+        self.calls: int = 0
+        self.call_times: list[float] = []
 
-    def __call__(self):
+    def __call__(self) -> str | Directive:
         self.calls += 1
         self.call_times.append(time.monotonic())
         if self.calls <= self.failures:
@@ -133,7 +133,7 @@ class Recorder(Service):
 
     def __init__(
         self, *, setup_hook=None, teardown_hook=None, status_hook=None, **kwargs
-    ):
+    ) -> None:
         self.events: list[str] = []
         self.statuses: list[Status] = []
         self.status_threads: set[threading.Thread] = set()
@@ -146,13 +146,14 @@ class Recorder(Service):
         self.events.append("setup")
         if self.setup_hook:
             self.setup_hook()
+        return None
 
-    def teardown(self):
+    def teardown(self) -> None:
         self.events.append("teardown")
         if self.teardown_hook:
             self.teardown_hook()
 
-    def on_status(self, status):
+    def on_status(self, status: Status) -> None:
         self.statuses.append(status)
         self.status_threads.add(threading.current_thread())
         if self.status_hook:
@@ -179,16 +180,32 @@ class Recorder(Service):
     def call[R](self, fn: Callable[..., R], /, *args, **kwargs) -> R:
         return fn(*args, **kwargs)
 
+    @overload
     @background
-    def hold(self, gate: Gate, result="held") -> str:
+    def hold(self, gate: Gate) -> Literal["held"]: ...
+
+    @overload
+    @background
+    def hold[T](self, gate: Gate, result: T) -> T: ...
+
+    @background
+    def hold[T](self, gate: Gate, result: T | str = "held") -> T | str:
         """Block the loop until the gate is released."""
         gate.started.set()
         if not gate.release.wait(TIMEOUT):
             raise AssertionError("gate never released")
         return result
 
+    @overload
     @background
-    async def hold_async(self, gate: Gate, result="held") -> str:
+    async def hold_asnyc(self, gate: Gate) -> Literal["held"]: ...
+
+    @overload
+    @background
+    async def hold_asnyc[T](self, gate: Gate, result: T) -> T: ...
+
+    @background
+    async def hold_async[T](self, gate: Gate, result: T | str = "held") -> T | str:
         """Wait until the gate is released, without blocking. cancel() interrupts it."""
         gate.started.set()
         deadline = time.monotonic() + TIMEOUT
@@ -202,7 +219,7 @@ class Recorder(Service):
 class Poller(Recorder, PollingService):
     """A Recorder that polls, and records each poll among its events."""
 
-    def __init__(self, *, poll_hook=None, **kwargs):
+    def __init__(self, *, poll_hook: Callable[[], Any] | None = None, **kwargs) -> None:
         self.poll_hook = poll_hook
         super().__init__(**kwargs)
 
@@ -210,6 +227,7 @@ class Poller(Recorder, PollingService):
         self.events.append("poll")
         if self.poll_hook:
             self.poll_hook()
+        return None
 
 
 def brief(status: Status):
@@ -225,7 +243,7 @@ def brief(status: Status):
     )
 
 
-def check_history(statuses: list[Status], final: Status):
+def check_history(statuses: list[Status], final: Status) -> None:
     """Assert the invariants every status history must satisfy."""
     assert statuses, "no statuses delivered"
     first = statuses[0]
@@ -259,7 +277,7 @@ def check_history(statuses: list[Status], final: Status):
         assert s.consecutive_failures <= s.lifetime_failures
 
 
-def assert_join_error(error: BaseException | None):
+def assert_join_error(error: BaseException | None) -> None:
     """join() on the worker raises Unrecoverable(RuntimeError). Only the
     RuntimeError is ever seen outside the worker."""
     assert type(error) is RuntimeError
@@ -280,7 +298,7 @@ def started[T: Service](svc: T) -> T:
     return svc
 
 
-def finish(svc: Service, *, drain=True) -> Status:
+def finish(svc: Service, *, drain: bool = True) -> Status:
     """Stop, join, and return the final status."""
     svc.stop(drain=drain)
     assert svc.join(TIMEOUT), "service did not stop"
@@ -309,27 +327,32 @@ class MakeType(Protocol):
 
 
 class EventedService(Service):
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs) -> None:
         kwargs.setdefault("backoff", 0.01)
-        self.events = []
+        self.events: list[str] = []
         super().__init__(**kwargs)
 
-    async def setup(self):
+    async def setup(self) -> None:
         self.events.append("setup")
 
-    async def teardown(self):
+    async def teardown(self) -> None:
         await asyncio.sleep(0)
         self.events.append("teardown")
 
     @background
-    async def wait(self, seconds, name):
+    async def wait[T](self, seconds: float, name: T) -> T:
         self.events.append(f"start {name}")
         await asyncio.sleep(seconds)
         self.events.append(f"end {name}")
         return name
 
     @background
-    async def flaky(self, seconds, calls, failures=1):
+    async def flaky(
+        self,
+        seconds: float,
+        calls: list[float],
+        failures: int = 1,
+    ) -> Literal["ok"]:
         calls.append(time.monotonic())
         await asyncio.sleep(seconds)
         if len(calls) <= failures:
@@ -337,10 +360,10 @@ class EventedService(Service):
         return "ok"
 
     @background
-    def warm_up(self):
+    def warm_up(self) -> None:
         """Do nothing, so that `setup` is guaranteed to have run."""
 
     @background
-    def plain(self, value):
+    def plain[T](self, value: T) -> T:
         self.events.append(f"plain {value}")
         return value
