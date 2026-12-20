@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
+import weakref
 
 import pytest
 from harness import TIMEOUT, wait_until
@@ -126,3 +128,25 @@ def test_the_event_loop_is_closed_when_the_service_ends():
         loop = svc._loop
         assert loop is not None and not loop.is_closed()
     assert loop.is_closed()
+
+
+def test_a_finished_future_does_not_keep_the_call_or_the_service_alive():
+    class Payload:
+        pass
+
+    class Holder(Service):
+        @background
+        def use(self, payload):
+            return 1
+
+    svc = Holder()
+    payload = Payload()
+    payload_ref, service_ref = weakref.ref(payload), weakref.ref(svc)
+    with svc:
+        future = svc.use(payload)
+        assert future.result(TIMEOUT) == 1
+    del payload, svc
+    gc.collect()
+    assert future.result(0) == 1  # the caller still holds the finished future
+    assert payload_ref() is None
+    assert service_ref() is None

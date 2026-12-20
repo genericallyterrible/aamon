@@ -13,6 +13,7 @@ import inspect
 import logging
 import math
 import time
+import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Generator
 from concurrent.futures import Future
@@ -270,7 +271,7 @@ type _AsyncTaskResult[R] = Coroutine[Any, None, _SyncTaskResult[R]]
 type _TaskResult[R] = _SyncTaskResult[R] | _AsyncTaskResult[R]
 
 
-@dataclass(slots=True, eq=False)
+@dataclass(slots=True, weakref_slot=True, eq=False)
 class _Job:
     """A queued task."""
 
@@ -416,9 +417,8 @@ def background[S: "Service", **P, R](
 
     @functools.wraps(func)
     def enqueue(self: S, /, *args: P.args, **kwargs: P.kwargs) -> TaskFuture[R]:
-        future: TaskFuture[R] = TaskFuture()
-        self._submit(_Job(future, functools.partial(func, self, *args, **kwargs)))
-        return future
+        call = functools.partial(func, self, *args, **kwargs)
+        return self._submit(call)
 
     return enqueue
 
@@ -1337,7 +1337,7 @@ class Service:
         finally:
             self._delivering = False
 
-    def _submit(self, job: _Job) -> None:
+    def _submit[R](self, call: Callable[[], _TaskResult[R]]) -> TaskFuture[R]:
         """Queue a new task.
 
         Raises
@@ -1348,6 +1348,9 @@ class Service:
         RuntimeError
             If the service was never started.
         """
+        future: TaskFuture[R] = TaskFuture()
+        job = _Job(future, call)
+
         from_task = current_thread() is self._worker and not self._delivering
         with self._lock:
             if self._mode is not _Mode.RUN and not (
@@ -1364,12 +1367,18 @@ class Service:
                 )
             self._inbox.append(job)
 
-        def interrupt_if_cancelled(future: Future[Any]) -> None:
-            if future.cancelled():
-                self._post(self._interrupt, job)
+        # A future keeps its callbacks, and callers keep futures, so the callback
+        # must not keep the job (with its arguments) or the service alive.
+        service_ref, job_ref = weakref.ref(self), weakref.ref(job)
 
-        job.future.add_done_callback(interrupt_if_cancelled)
+        def interrupt_if_cancelled(future: Future[Any]) -> None:
+            service, job = service_ref(), job_ref()
+            if future.cancelled() and service is not None and job is not None:
+                service._post(service._interrupt, job)
+
+        future.add_done_callback(interrupt_if_cancelled)
         self._post(self._wake.set)
+        return future
 
 
 class PollingService(Service):
