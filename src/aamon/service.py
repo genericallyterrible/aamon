@@ -13,7 +13,6 @@ import inspect
 import logging
 import math
 import time
-import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Generator
 from concurrent.futures import Future
@@ -564,11 +563,11 @@ class Service:
 
         # Shared between threads, guarded by `_lock`.
         self._lock = RLock()
-        """Guards `_mode`, `_status`, `_started` and `_entered`. It makes checking
-        `_mode` and appending to `_inbox` one step, so no job is queued once the
-        scheduler has decided to exit. It also keeps `_status` and its delivery
-        in the same order, and makes `start` and `__enter__` atomic. Reentrant,
-        as they call each other."""
+        """Guards `_mode`, `_status`, `_started`, `_entered`, `_loop` and
+        `_early`. It makes checking `_mode` and appending to `_inbox` one step,
+        so no job is queued once the scheduler has decided to exit. It also
+        keeps `_status` and its delivery in the same order, and makes `start`
+        and `__enter__` atomic. Reentrant, as they call each other."""
         self._status = Status(
             max_failures=self.max_failures,
             failure_behavior=self.failure_behavior,
@@ -581,10 +580,12 @@ class Service:
         self._entered = False
         """Whether `__enter__` has been called."""
 
-        # The thread and its loop.
-        self._loop = asyncio.new_event_loop()
-        """The service's event loop. Callbacks queued before `start` wait for it."""
-        weakref.finalize(self, self._loop.close)  # if the service never starts
+        # The thread and its loop. The loop is made on the thread, so a service
+        # that never starts has none.
+        self._loop: asyncio.AbstractEventLoop | None = None
+        """The service's event loop, once the thread has made it."""
+        self._early: list[tuple[Callable[..., object], tuple[object, ...]]] = []
+        """What `_post` was asked to run before there was a loop, in order."""
         self._worker = Thread(target=self._run, name=type(self).__name__, daemon=daemon)
         """Thread that runs the event loop."""
         self._post(self._deliver, self._status)
@@ -717,7 +718,6 @@ class Service:
                 self._request(_Mode.CANCEL)  # so that later calls raise ServiceError
                 self._update(state=State.FAILED, error=e)
                 self._cancel_queued()
-                self._loop.close()
                 raise
 
     def stop(self, *, drain: bool = True) -> None:
@@ -1194,8 +1194,13 @@ class Service:
         """
         # The runner also cleans up: leftover asyncio tasks, async generators,
         # and the default executor.
-        with asyncio.Runner(loop_factory=lambda: self._loop) as runner:
+        with asyncio.Runner() as runner:
             loop = runner.get_loop()
+            with self._lock:
+                for callback, args in self._early:
+                    loop.call_soon(callback, *args)
+                self._early.clear()
+                self._loop = loop
             main = loop.create_task(self._main())
             while not main.done():
                 try:
@@ -1219,9 +1224,18 @@ class Service:
             self._update(state=state, retry_at=None)
 
     def _post(self, callback: Callable[..., object], *args: object) -> None:
-        """Run `callback` on the loop soon. Safe to call from any thread."""
+        """Run `callback` on the loop soon. Safe to call from any thread.
+
+        Before the loop exists, the callbacks wait for it, in order. This is the
+        only place that looks at `_loop`.
+        """
+        with self._lock:
+            loop = self._loop
+            if loop is None:
+                self._early.append((callback, args))
+                return
         try:
-            self._loop.call_soon_threadsafe(callback, *args)
+            loop.call_soon_threadsafe(callback, *args)
         except RuntimeError:  # the loop has closed
             pass
 

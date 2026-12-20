@@ -68,3 +68,10 @@ def test_exit_does_not_mask_the_blocks_own_exception():
         svc.send()
         wait_until(lambda: svc.status.state.value == "failed", message="failed")
         raise KeyError
+
+
+def test_a_service_that_never_starts_has_no_event_loop():
+    svc = Service()
+    assert svc._loop is None
+    svc.stop()  # callbacks queued before start are held, and harmless
+    assert svc._loop is None
