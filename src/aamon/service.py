@@ -277,6 +277,8 @@ class _Job:
     """The error of the last failed attempt."""
     started: bool = False
     """Whether the current attempt has begun to run."""
+    task: asyncio.Task[None] | None = None
+    """The asyncio task of the latest attempt."""
 
 
 @dataclass(slots=True)
@@ -387,6 +389,15 @@ def background[S: "Service", **P, R](
         finished.
     RuntimeError
         Raised by the returned method if the service was never started.
+
+    Notes
+    -----
+    Cancelling the future also interrupts the task, if it is running and
+    ``async def``, as `asyncio.Task.cancel` does where it awaits. A ``def`` task
+    runs to its end.
+
+    Calling a decorated method from inside a task queues a new task. It does not
+    run the method in place. Put shared code in an undecorated method.
 
     Warnings
     --------
@@ -939,7 +950,7 @@ class Service:
         self._update(
             state=State.WORKING, retry_at=None, consecutive_failures=job.failures
         )
-        task = asyncio.get_running_loop().create_task(self._attempt(job))
+        task = job.task = asyncio.get_running_loop().create_task(self._attempt(job))
         self._running[task] = job
         task.add_done_callback(self._on_done)
 
@@ -957,6 +968,11 @@ class Service:
             self._on_error(job, _collapse(e))
         else:
             self._on_result(job, result)
+
+    def _interrupt(self, job: _Job) -> None:
+        """Cancel the attempt of a job whose caller cancelled its future."""
+        if job.task is not None and not job.task.done():
+            job.task.cancel()
 
     def _on_done(self, task: asyncio.Task[None]) -> None:
         """Forget a finished attempt, and wake the scheduler."""
@@ -1307,6 +1323,12 @@ class Service:
                     f"before queuing tasks"
                 )
             self._inbox.append(job)
+
+        def interrupt_if_cancelled(future: Future[Any]) -> None:
+            if future.cancelled():
+                self._post(self._interrupt, job)
+
+        job.future.add_done_callback(interrupt_if_cancelled)
         self._post(self._wake.set)
 
 

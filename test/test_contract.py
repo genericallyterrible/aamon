@@ -31,6 +31,25 @@ class Mailer(Service):
         raise ValueError("task error")
 
 
+def test_cancelling_a_running_async_future_cancels_the_task():
+    with Mailer() as svc:
+        future = svc.slow()
+        assert svc.running.wait(TIMEOUT)
+        assert future.cancel()
+        assert svc.cancelled.wait(TIMEOUT)  # the body was interrupted
+
+
+def test_cancelling_a_queued_future_never_runs_it():
+    with Mailer() as svc:
+        blocker = svc.slow()
+        assert svc.running.wait(TIMEOUT)
+        queued = svc.slow()
+        queued.cancel()
+        blocker.cancel()
+        assert svc.cancelled.wait(TIMEOUT)
+        assert queued.cancelled()
+
+
 @pytest.mark.parametrize("behavior", list(FailureBehavior))
 def test_a_task_error_never_raises_from_join_or_exit(behavior):
     with Mailer(max_failures=1, failure_behavior=behavior) as svc:
