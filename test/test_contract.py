@@ -6,9 +6,9 @@ import asyncio
 import threading
 
 import pytest
-from harness import TIMEOUT
+from harness import TIMEOUT, wait_until
 
-from aamon import FailureBehavior, Service, background
+from aamon import FailureBehavior, Service, ServiceError, background
 
 
 class Mailer(Service):
@@ -38,3 +38,33 @@ def test_a_task_error_never_raises_from_join_or_exit(behavior):
         with pytest.raises(ValueError, match="task error"):
             future.result(TIMEOUT)
     assert svc.join(TIMEOUT)  # nothing was raised on exit either
+
+
+def test_exit_raises_service_error_when_setup_never_works():
+    class NoConnection(Service):
+        def setup(self):
+            raise OSError("refused")
+
+        @background
+        def send(self):
+            pass
+
+    with pytest.raises(ServiceError) as info, NoConnection(max_failures=1) as svc:
+        svc.send()
+        wait_until(lambda: svc.status.state.value == "failed", message="failed")
+    assert isinstance(info.value.__cause__, OSError)
+
+
+def test_exit_does_not_mask_the_blocks_own_exception():
+    class NoConnection(Service):
+        def setup(self):
+            raise OSError("refused")
+
+        @background
+        def send(self):
+            pass
+
+    with pytest.raises(KeyError), NoConnection(max_failures=1) as svc:
+        svc.send()
+        wait_until(lambda: svc.status.state.value == "failed", message="failed")
+        raise KeyError

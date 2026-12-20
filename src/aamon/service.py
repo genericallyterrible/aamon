@@ -468,6 +468,9 @@ class Service:
     new attempts start in the meantime. Tasks that are already awaiting run to
     completion, and can still succeed, before `teardown` runs.
 
+    `setup` is lazy: it first runs when there is a task to start, not at
+    `start`. A service with no tasks never sets up or tears down.
+
     A task can also return `REQUEUE` to run again from the top, behind the tasks
     already queued, return `CANCEL` to be dropped, or raise `Unrecoverable` to
     fail without a retry. To wait, make the task ``async def`` and await
@@ -512,9 +515,10 @@ class Service:
     Notes
     -----
     A failure in `setup` belongs to no single task: after `max_failures` in a
-    row, every task then ready to run gets the exception. A failure in a task
-    counts against that task alone. In both cases `failure_behavior` then
-    decides whether the whole service gives up.
+    row, the service fails, and cancels the tasks that were waiting. `join`
+    then raises `ServiceError`. A failure in a task counts against that task
+    alone, and `failure_behavior` decides whether the whole service gives up.
+    The task's error goes to its future, never to `join`.
 
     Examples
     --------
@@ -1096,13 +1100,10 @@ class Service:
         elif isinstance(error, Exception):
             _logger.error("preparation failed", exc_info=error)
             self._prepare_failures += 1
-            recovery, _ = self._handle_failure(error, self._prepare_failures)
-            if self._prepare_failures >= self.max_failures:
-                self._prepare_failures = 0
-                while self._ready:
-                    job = self._ready.popleft()
-                    job.error = error
-                    recovery.failed.append(job)
+            exhausted = self._prepare_failures >= self.max_failures
+            self._handle_failure(error, self._prepare_failures, retry=not exhausted)
+            if exhausted:  # no task is to blame: fail the service, cancel the queue
+                self._crash(error)
         else:
             if isinstance(error, Unrecoverable):
                 error = _unwrap(error)

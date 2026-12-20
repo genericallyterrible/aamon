@@ -100,16 +100,22 @@ def test_setup_failure_counts_as_an_attempt_and_tears_down(make: MakeType):
     assert svc.status.lifetime_failures == 1
 
 
-def test_setup_failing_every_time_gives_up(make: MakeType):
+@pytest.mark.parametrize("behavior", list(FailureBehavior))
+def test_setup_failing_every_time_gives_up(make: MakeType, behavior):
     def setup_hook():
         raise ValueError("no connection")
 
-    svc = make(backoff=0, max_failures=2, setup_hook=setup_hook)
+    svc = make(
+        backoff=0, max_failures=2, failure_behavior=behavior, setup_hook=setup_hook
+    )
     future = svc.echo(1)
-    with pytest.raises(ValueError, match="no connection"):
-        future.result(TIMEOUT)
-    assert svc.join(TIMEOUT)
+    error = join_failed(svc)  # no task is to blame, so `join` reports it
+    assert isinstance(error, ValueError) and str(error) == "no connection"
+    assert future.cancelled()
     assert svc.status.state is State.FAILED
+    assert svc.status.error is error
+    with pytest.raises(ServiceError):
+        svc.echo(2)
     wait_for_events(svc, ["setup", "teardown", "setup", "teardown"])
 
 
@@ -446,34 +452,6 @@ def test_forgiving_does_not_wait_after_the_last_attempt(
 
     # A wait after the last attempt would be at least the backoff.
     fast_enough(measure, limit=backoff / 2)
-
-
-def test_forgiving_survives_setup_failing_every_time(make: MakeType):
-    """A setup failure is shared by every task in the round."""
-    entered, release = threading.Event(), threading.Event()
-
-    def setup_hook():
-        entered.set()
-        assert release.wait(TIMEOUT)
-        raise ValueError("no connection")
-
-    svc = make(
-        backoff=0,
-        max_failures=2,
-        failure_behavior=FailureBehavior.FORGIVING,
-        setup_hook=setup_hook,
-    )
-    futures = [svc.echo(0)]
-    assert entered.wait(TIMEOUT)
-    futures += [svc.echo(1), svc.echo(2)]  # these two form the next round
-    release.set()
-    for future in futures:
-        with pytest.raises(ValueError, match="no connection"):
-            future.result(TIMEOUT)
-    assert svc.status.accepting
-    assert svc.status.lifetime_failures == 4  # two rounds of two attempts
-    wait_for_events(svc, ["setup", "teardown"] * 4)
-    assert finish(svc).state is State.STOPPED
 
 
 def test_forgiving_drain_runs_everything_after_a_failed_task(make: MakeType):

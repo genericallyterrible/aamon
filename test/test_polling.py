@@ -26,7 +26,6 @@ from harness import (
 from aamon.service import (
     CANCEL,
     REQUEUE,
-    FailureBehavior,
     PollingService,
     Service,
     State,
@@ -144,25 +143,11 @@ def test_poll_failure_is_retried_after_a_fresh_setup(make: MakeType):
 def test_poll_failing_every_time_gives_up(make: MakeType):
     poll = Flaky(10)
     svc = make(Poller, backoff=0, max_failures=2, poll_hook=poll)
-    assert svc.echo(1).exception(TIMEOUT) is poll.errors[-1]
-    assert svc.join(TIMEOUT)
+    future = svc.echo(1)
+    assert join_failed(svc) is poll.errors[-1]  # no task is to blame
+    assert future.cancelled()
     assert svc.status.state is State.FAILED
     assert poll.calls == 2
-
-
-def test_forgiving_polls_again_after_giving_up_on_a_round(make: MakeType):
-    poll = Flaky(2)
-    svc = make(
-        Poller,
-        backoff=0,
-        max_failures=2,
-        interval=0.01,
-        failure_behavior=FailureBehavior.FORGIVING,
-        poll_hook=poll,
-    )
-    assert svc.echo(1).exception(TIMEOUT) is poll.errors[-1]
-    assert svc.echo(2).result(TIMEOUT) == 2
-    assert poll.calls == 3
 
 
 def test_task_failure_polls_again_without_waiting(make: MakeType):
