@@ -8,7 +8,7 @@ resolution-markers = [
 
 [[package]]
 name = "aamon"
-version = "0.2.0"
+version = "0.2.1a0"
 source = { editable = "." }
 
 [package.dev-dependencies]
