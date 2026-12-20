@@ -26,6 +26,7 @@ from harness import (
 )
 
 from aamon.service import (
+    FailureBehavior,
     State,
     background,
 )
@@ -70,7 +71,12 @@ def test_join_on_the_worker_fails_the_service(make: MakeType, where: str):
             if where == "teardown":  # reached after Flaky's first failure
                 self.join()
 
-    svc = make(Joiner, backoff=0, max_failures=3)
+    svc = make(
+        Joiner,
+        backoff=0,
+        max_failures=3,
+        failure_behavior=FailureBehavior.STRICT,
+    )
     future = svc.call(svc.join if where == "task" else Flaky(1))
     assert entered.wait(TIMEOUT)
     queued = svc.echo(1)  # too late for the first round

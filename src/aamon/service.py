@@ -64,20 +64,24 @@ down, and it does not count as completed.
 
 
 class FailureBehavior(StrEnum):
-    """What a `Service` does when something fails `max_failures` times.
+    """What a `Service` does when a task fails `max_failures` times.
 
-    Either way, the affected futures get the last exception.
+    Either way, the task's future gets the last exception. A failure of `setup`
+    or `PollingService.poll` is not a task failure: after `max_failures` in a
+    row it always fails the service.
 
     Attributes
     ----------
+    FORGIVING
+        The service gives up on that task only, and carries on.
     STRICT
         The service gives up: it cancels the queued tasks and ends ``FAILED``.
-    FORGIVING
-        The service gives up on the affected tasks only, and carries on.
+        `Service.join` does not raise for this, because the cause is the
+        task's error, and that is in its future.
     """
 
-    STRICT = "strict"
     FORGIVING = "forgiving"
+    STRICT = "strict"
 
 
 class State(StrEnum):
@@ -151,7 +155,7 @@ class Status:
     lifetime_failures: int = 0
     error: BaseException | None = None
     retry_at: float | None = None
-    failure_behavior: FailureBehavior = FailureBehavior.STRICT
+    failure_behavior: FailureBehavior = FailureBehavior.FORGIVING
 
     @property
     def is_finished(self) -> bool:
@@ -480,7 +484,7 @@ class Service:
     ----------
     max_failures : int, default 5
         Maximum number of attempts, including the first.
-    failure_behavior : FailureBehavior, default FailureBehavior.STRICT
+    failure_behavior : FailureBehavior, default FailureBehavior.FORGIVING
         What the service does when something fails `max_failures` times.
     backoff : float, default 0.5
         Seconds from a failure to the first retry. The wait doubles after
@@ -540,7 +544,7 @@ class Service:
         self,
         *,
         max_failures: int = 5,
-        failure_behavior: FailureBehavior = FailureBehavior.STRICT,
+        failure_behavior: FailureBehavior = FailureBehavior.FORGIVING,
         backoff: float = 0.5,
         max_backoff: float = 30.0,
         daemon: bool = False,
@@ -1339,7 +1343,7 @@ class PollingService(Service):
         self,
         *,
         max_failures: int = 5,
-        failure_behavior: FailureBehavior = FailureBehavior.STRICT,
+        failure_behavior: FailureBehavior = FailureBehavior.FORGIVING,
         backoff: float = 0.5,
         max_backoff: float = 30.0,
         interval: float = 5.0,

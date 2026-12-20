@@ -157,7 +157,13 @@ def test_many_threads_stopping_and_cancelling_at_once(chaos):
 def test_status_history_under_random_failures_and_shutdown(chaos):
     rng = random.Random(99)
     for _ in range(30):
-        svc = started(Recorder(backoff=0, max_failures=rng.randint(1, 3)))
+        svc = started(
+            Recorder(
+                backoff=0,
+                max_failures=rng.randint(1, 3),
+                failure_behavior=FailureBehavior.STRICT,
+            )
+        )
         futures = []
         for _ in range(rng.randint(1, 10)):
             try:

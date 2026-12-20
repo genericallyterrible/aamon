@@ -61,7 +61,7 @@ def test_retries_until_success(make: MakeType):
 
 
 def test_gives_up_after_max_failures(make: MakeType):
-    svc = make(backoff=0, max_failures=3)
+    svc = make(backoff=0, max_failures=3, failure_behavior=FailureBehavior.STRICT)
     gate = Gate()
     flaky = Flaky(10)
     failing = svc.call(flaky)
@@ -174,7 +174,7 @@ def test_retry_status_sequence(make: MakeType):
 
 
 def test_give_up_status_sequence(make: MakeType):
-    svc = make(backoff=0, max_failures=2)
+    svc = make(backoff=0, max_failures=2, failure_behavior=FailureBehavior.STRICT)
     wait_until(lambda: svc.status.state is State.IDLE, message="idle")
     svc.call(Flaky(5)).exception(TIMEOUT)
     assert svc.join(TIMEOUT)
@@ -193,7 +193,7 @@ def test_give_up_status_sequence(make: MakeType):
 
 
 def test_max_failures_one_never_backs_off(make: MakeType):
-    svc = make(max_failures=1)
+    svc = make(max_failures=1, failure_behavior=FailureBehavior.STRICT)
     svc.call(Flaky(1)).exception(TIMEOUT)
     assert svc.join(TIMEOUT)
     assert State.BACKOFF not in {s.state for s in svc.statuses}
@@ -325,10 +325,10 @@ def test_failure_behavior_is_stored_and_reported(
     check_history(svc.statuses, final)
 
 
-def test_failure_behavior_defaults_to_strict(make: MakeType):
+def test_failure_behavior_defaults_to_forgiving(make: MakeType):
     svc = make()
-    assert svc.failure_behavior is FailureBehavior.STRICT
-    assert svc.status.failure_behavior is FailureBehavior.STRICT
+    assert svc.failure_behavior is FailureBehavior.FORGIVING
+    assert svc.status.failure_behavior is FailureBehavior.FORGIVING
 
 
 def test_explicit_strict_gives_up_on_all_work(make: MakeType):
@@ -560,7 +560,7 @@ def test_simultaneous_failures_share_one_teardown():
 
 
 def test_strict_give_up_lets_running_tasks_succeed():
-    svc = EventedService(max_failures=1)
+    svc = EventedService(max_failures=1, failure_behavior=FailureBehavior.STRICT)
     svc.start()
     running = svc.wait(0.2, "running")
     bad = svc.flaky(0.01, [], failures=99)

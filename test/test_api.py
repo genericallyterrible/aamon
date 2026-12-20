@@ -44,7 +44,7 @@ def test_state_values():
 
 
 def test_failure_behavior_values():
-    assert [b.value for b in FailureBehavior] == ["strict", "forgiving"]
+    assert [b.value for b in FailureBehavior] == ["forgiving", "strict"]
     assert str(FailureBehavior.FORGIVING) == "forgiving"
     assert FailureBehavior("strict") is FailureBehavior.STRICT
 
@@ -60,7 +60,7 @@ def test_status_fields_and_defaults():
         ("lifetime_failures", 0),
         ("error", None),
         ("retry_at", None),
-        ("failure_behavior", FailureBehavior.STRICT),
+        ("failure_behavior", FailureBehavior.FORGIVING),
     ]
 
 
@@ -96,7 +96,7 @@ def test_status_str(monkeypatch):
         retry_at=now + 100.4,
     )
     assert str(backing_off) == (
-        "backoff, 0 done, retry 1/3 in 100s (strict), ValueError('x')"
+        "backoff, 0 done, retry 1/3 in 100s (forgiving), ValueError('x')"
     )
     forgiving = dataclasses.replace(
         backing_off, failure_behavior=FailureBehavior.FORGIVING
@@ -174,7 +174,7 @@ def test_constructor_signature():
     kw = inspect.Parameter.KEYWORD_ONLY
     assert [(p.name, p.kind, p.default) for p in params] == [
         ("max_failures", kw, 5),
-        ("failure_behavior", kw, FailureBehavior.STRICT),
+        ("failure_behavior", kw, FailureBehavior.FORGIVING),
         ("backoff", kw, 0.5),
         ("max_backoff", kw, 30.0),
         ("daemon", kw, False),
