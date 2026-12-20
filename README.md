@@ -1,6 +1,6 @@
 # Aamon
 
-[![Python version](https://img.shields.io/pypi/pyversions/aamon)]((https://pypi.org/project/aamon/))
+[![Python version](https://img.shields.io/pypi/pyversions/aamon)](https://pypi.org/project/aamon/)
 [![PyPI version](https://img.shields.io/pypi/v/aamon)](https://pypi.org/project/aamon/)
 [![Tests](https://github.com/genericallyterrible/aamon/actions/workflows/ci.yml/badge.svg)](https://github.com/genericallyterrible/aamon/actions/workflows/ci.yml)
 [![Coverage](https://codecov.io/gh/genericallyterrible/aamon/branch/main/graph/badge.svg)](https://codecov.io/gh/genericallyterrible/aamon)
@@ -48,7 +48,7 @@ asyncio.run(async_main())
 - One future for both kinds of caller: `.result()` in threads, `await` in coroutines.
 - Tasks can be `def` or `async def`. `async def` tasks overlap while they await, and `def` tasks run one at a time.
 - Failed tasks are retried with exponential backoff, after a fresh teardown and setup.
-- Tasks can steer with `REQUEUE`, `CANCEL` and `Unrecoverable`.
+- A failing task never takes the service down by default. Tasks can steer with `REQUEUE`, `CANCEL` and `Unrecoverable`.
 - Immutable `Status` snapshots, and an `on_status` hook for every change.
 - `PollingService` shares one periodic state update between many tasks.
 - Fully typed, with no dependencies beyond the standard library.
@@ -175,26 +175,24 @@ class Counter(Service):
         return self.total
 
 
-async def main(counter: Counter) -> None:
-    print("coroutine added", await counter.add(1))
-
-
 with Counter() as counter:
-    thread = threading.Thread(
-        target=lambda: print("thread added", counter.add(10).result())
-    )
+    thread = threading.Thread(target=lambda: counter.add(10).result())
     thread.start()
-    asyncio.run(main(counter))
+
+    async def main() -> None:
+        await counter.add(1)
+
+    asyncio.run(main())
     thread.join()
-    print("total", counter.total)
+    print("total", counter.total)  # 11, whichever got there first
 ```
 
 ### Retrying failures
 
-A task that raises an `Exception` is attempted again after a backoff, and `setup` and `teardown` run around each retry, so tasks must be safe to repeat. After `max_failures` attempts, `failure_behavior` decides what happens next. `FailureBehavior.FORGIVING` drops the failed task and carries on. The default, `FailureBehavior.STRICT`, stops the service. Either way, the future gets the exception. The service logs each failed attempt, so expect tracebacks in the output.
+A task that raises an `Exception` is attempted again after a backoff, and `setup` and `teardown` run around each retry, so tasks must be safe to repeat. After `max_failures` attempts, `failure_behavior` decides what happens next. The default, `FailureBehavior.FORGIVING`, drops the failed task and carries on. `FailureBehavior.BREAKER` is the same, and also remembers: after one task uses up its attempts, tasks that fail are given up on after a single attempt until some task succeeds, so a down dependency doesn't cost every queued task a full retry schedule. `FailureBehavior.STRICT` stops the service and cancels the queue. Either way, the task's future gets the exception, and `join()` does not raise it: a task's error is only ever in its future. `join()` and leaving a `with` block raise `ServiceError` when the service itself fails, for example when `setup` still fails after `max_failures` attempts, in a row. Then the tasks that were waiting are cancelled. The service logs each failed attempt, so expect tracebacks in the output.
 
 ```python
-from aamon import FailureBehavior, Service, background
+from aamon import Service, background
 
 
 class Flaky(Service):
@@ -219,9 +217,7 @@ class Down(Service):
         raise ConnectionError("still down")
 
 
-with Down(
-    max_failures=2, backoff=0.05, failure_behavior=FailureBehavior.FORGIVING
-) as down:
+with Down(max_failures=2, backoff=0.05) as down:
     try:
         down.fetch().result()
     except ConnectionError as error:
@@ -286,7 +282,8 @@ from aamon import Service, State, Status, background
 
 
 class Watched(Service):
-    def setup(self) -> None:
+    def __init__(self) -> None:
+        super().__init__()
         self.seen: list[State] = []
 
     def on_status(self, status: Status) -> None:
@@ -307,7 +304,7 @@ print([state.value for state in watched.seen])
 
 ### Sharing one read between tasks
 
-When many tasks need the same expensive read, such as listing every job on a server, use `PollingService`. It runs `poll` on a shared tick, and tasks return `REQUEUE` until the state that `poll` stored says they are done.
+When many tasks need the same expensive read, such as listing every job on a server, use `PollingService`. It runs `poll` on a shared tick, and tasks return `REQUEUE` until the state that `poll` stored says they are done. A requeued task waits for the next tick. A new task does not: it starts at once on the latest state, which may be up to `interval` old.
 
 ```python
 from aamon import REQUEUE, Directive, PollingService, background
@@ -330,7 +327,7 @@ with Waiter(interval=0.05) as waiter:
 
 ### Stopping
 
-Leaving a `with` block calls `stop()`, which waits for queued tasks to finish, or `cancel()` if the block raised. To stop a service you started yourself, call `stop()` to drain the queue, or `cancel()` to also cancel tasks that are awaiting. `join()` waits for the worker thread to end.
+Leaving a `with` block calls `stop()`, which waits for queued tasks to finish, or `cancel()` if the block raised. A task that returns `REQUEUE` gets one last turn and is then cancelled, so a `with` block does not wait for it to be done. A service that is never stopped keeps the interpreter alive, so always use a `with` block or call `stop()` or `cancel()`. Pass `daemon=True` if the thread may be cut off at exit instead, losing any queued tasks. To stop a service you started yourself, call `stop()` to drain the queue, or `cancel()` to also cancel tasks that are awaiting. `join()` waits for the worker thread to end.
 
 ```python
 import asyncio
@@ -351,6 +348,14 @@ slow.cancel()
 slow.join()
 print(nap.cancelled(), slow.status.state.value)
 ```
+
+### Things to know
+
+- `setup` is lazy. It runs before the first task, not at `start()`, so a service with no tasks never sets up or tears down. Set up attributes that `on_status` reads in `__init__`, after `super().__init__()`.
+- Calling a `@background` method from inside a task queues a new task and returns its future. It does not run the method in place. Put shared code in an undecorated method.
+- Cancelling a future also cancels its task if that is running and `async def`, so `asyncio.wait_for(service.fetch(), 1)` stops the work on a timeout. A `def` task runs to its end.
+- A stopped or failed service refuses new tasks with `ServiceError`, chained from the failure if there was one.
+- `start`, `stop`, `cancel`, `join`, `status`, `setup`, `teardown` and `on_status` are taken, so subclasses should not use those names for anything else.
 
 ## Documentation
 
