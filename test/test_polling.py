@@ -67,6 +67,7 @@ def test_polling_service_api():
     assert set(params) == set(base) | {"interval"}
     assert params["interval"].default == 5.0
     assert params["daemon"].default is False
+    assert PollingService().interval == 5.0
 
 
 def test_poll_runs_after_setup_and_before_tasks(make: MakeType):
