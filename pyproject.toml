@@ -1,6 +1,6 @@
 [project]
 name = "aamon"
-version = "0.2.1a0"
+version = "0.2.1"
 description = "Background worker classes with retries, asyncio support, and observable status."
 readme = "README.md"
 authors = [
